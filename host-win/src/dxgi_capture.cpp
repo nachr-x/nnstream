@@ -316,8 +316,19 @@ void DxgiCapture::ExtractCursor(const DXGI_OUTDUPL_FRAME_INFO& info, CursorUpdat
     // On shape-only update frames (LastMouseUpdateTime == 0), retain last_cursor_visible_ so we never
     // falsely tell macOS the cursor became invisible!
     if (info.LastMouseUpdateTime.QuadPart != 0) {
-        const bool visible = info.PointerPosition.Visible != FALSE;
+        bool visible = info.PointerPosition.Visible != FALSE;
         cursor_state_synced_ = true;
+        if (!visible && last_cursor_visible_) {
+            // DXGI reports PointerPosition.Visible=FALSE whenever DWM temporarily falls back to
+            // software-composited cursor rendering (common on NVIDIA during window drags), even
+            // though the OS cursor is still visible. Cross-check with Win32 GetCursorInfo() so we
+            // never falsely trigger FPS relative mouse lock on the client.
+            CURSORINFO ci{};
+            ci.cbSize = sizeof(ci);
+            if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) != 0) {
+                visible = true;
+            }
+        }
         if (visible != last_cursor_visible_) {
             last_cursor_visible_ = visible;
             out_cursor.changed = true;
