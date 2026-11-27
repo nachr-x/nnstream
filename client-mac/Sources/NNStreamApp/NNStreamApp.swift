@@ -1,0 +1,1074 @@
+import AppKit
+import SwiftUI
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private static let closeWindowMenuItemTag = 48990
+
+    weak var session: StreamSession?
+    private weak var mainWindow: NSWindow?
+    private var windowObservers: [NSObjectProtocol] = []
+    private var pendingQuitFullScreenObserver: NSObjectProtocol?
+    private var pendingQuitFullScreenDone = false
+    private var isShowingCloseAlert = false
+    private var isShowingQuitAlert = false
+    private var isExitingFullScreen = false
+    private var justDismissedCloseSheet = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Prevent AppKit from auto-injecting Dictation / Emoji items into the trimmed Edit menu.
+        UserDefaults.standard.set(true, forKey: "NSDisabledDictationMenuItem")
+        UserDefaults.standard.set(true, forKey: "NSDisabledCharacterPaletteMenuItem")
+
+        let info = Bundle.main.infoDictionary
+        let ver = (info?["CFBundleShortVersionString"] as? String) ?? "dev"
+        let build = (info?["CFBundleVersion"] as? String) ?? "0"
+        let osVer = ProcessInfo.processInfo.operatingSystemVersionString
+        ClientLogger.shared.info("=== nnStream v\(ver) (\(build)) started on macOS \(osVer) ===")
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            for window in NSApp.windows {
+                window.makeKeyAndOrderFront(nil)
+            }
+            if let win = self.resolveMainWindow() {
+                self.attachWindow(win)
+            }
+            self.pruneMainMenu()
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let session = session, session.isConnected else {
+            return .terminateNow
+        }
+        guard !isShowingQuitAlert else {
+            return .terminateCancel
+        }
+
+        isShowingQuitAlert = true
+        let l10n = session.l10n
+
+        // Dismiss any active disconnect confirmation sheet before transitioning to quit confirmation.
+        if let win = resolveMainWindow(), let sheet = win.attachedSheet {
+            win.endSheet(sheet, returnCode: .cancel)
+            isShowingCloseAlert = false
+        }
+
+        // Scheme A: Disconnect immediately and return to the nnStream home screen, then ask to confirm quit.
+        ClientLogger.shared.info("Quit requested while streaming: disconnecting first and prompting on home screen")
+        session.disconnect()
+
+        let win = resolveMainWindow()
+        if let win = win, win.styleMask.contains(.fullScreen) {
+            presentQuitAlertAfterExitingFullScreen(window: win, l10n: l10n)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.presentQuitConfirmationAlert(window: win, l10n: l10n)
+            }
+        }
+        return .terminateLater
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let session = session, session.isConnected {
+            session.disconnect()
+        }
+        clearPendingQuitFullScreenObserver()
+        removeWindowObservers()
+    }
+
+    func attach(session: StreamSession, window: NSWindow? = nil) {
+        self.session = session
+        session.metalView.onRequestCloseConfirm = { [weak self] in
+            self?.requestCloseCurrentWindow()
+        }
+        session.metalView.onWindowAttached = { [weak self] win in
+            self?.attachWindow(win)
+        }
+        if let win = window ?? resolveMainWindow() {
+            attachWindow(win)
+        }
+        pruneMainMenu()
+    }
+
+    func attachWindow(_ window: NSWindow) {
+        guard !(window is NSPanel) else { return }
+        if mainWindow !== window {
+            removeWindowObservers()
+            mainWindow = window
+            let nc = NotificationCenter.default
+            let fullScreenEnterObs = nc.addObserver(
+                forName: NSWindow.didEnterFullScreenNotification,
+                object: window,
+                queue: .main
+            ) { [weak self, weak window] _ in
+                Task { @MainActor in
+                    guard let self = self, let win = window else { return }
+                    self.isExitingFullScreen = false
+                    self.hookCloseButton(for: win)
+                    self.pruneMainMenu()
+                }
+            }
+            let fullScreenWillExitObs = nc.addObserver(
+                forName: NSWindow.willExitFullScreenNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.isExitingFullScreen = true
+                }
+            }
+            let fullScreenDidExitObs = nc.addObserver(
+                forName: NSWindow.didExitFullScreenNotification,
+                object: window,
+                queue: .main
+            ) { [weak self, weak window] _ in
+                Task { @MainActor in
+                    guard let self = self, let win = window else { return }
+                    self.isExitingFullScreen = false
+                    self.hookCloseButton(for: win)
+                    self.pruneMainMenu()
+                }
+            }
+            windowObservers.append(contentsOf: [
+                fullScreenEnterObs,
+                fullScreenWillExitObs,
+                fullScreenDidExitObs,
+            ])
+        }
+        hookCloseButton(for: window)
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        if isEditMenu(menu) {
+            trimEditMenu(menu)
+        } else if isViewMenu(menu) {
+            trimViewMenu(menu)
+        } else if isWindowMenu(menu) {
+            trimWindowMenu(menu)
+        }
+    }
+
+    /// Removes unused SwiftUI/AppKit default top-level menus (File, Help) and trims Edit / View / Window
+    /// down to practical items while keeping Cmd+W routed through our close confirmation guard.
+    func pruneMainMenu() {
+        guard let mainMenu = NSApp.mainMenu else { return }
+
+        var toRemove: [NSMenuItem] = []
+        for (idx, item) in mainMenu.items.enumerated() {
+            // Always preserve index 0 (the nnStream application menu).
+            if idx == 0 { continue }
+            guard let sub = item.submenu else { continue }
+
+            // Preserve our custom Stream control menu intact.
+            if sub.title == "串流控制" || sub.title == "Stream" {
+                continue
+            }
+
+            if isHelpMenu(sub) {
+                toRemove.append(item)
+                NSApp.helpMenu = nil
+                continue
+            }
+
+            if isFileMenu(sub) {
+                toRemove.append(item)
+                continue
+            }
+
+            if isEditMenu(sub) {
+                trimEditMenu(sub)
+                sub.delegate = self
+                continue
+            }
+
+            if isViewMenu(sub) {
+                trimViewMenu(sub)
+                sub.delegate = self
+                continue
+            }
+
+            if isWindowMenu(sub) {
+                trimWindowMenu(sub)
+                sub.delegate = self
+                continue
+            }
+        }
+
+        for item in toRemove {
+            mainMenu.removeItem(item)
+        }
+
+        recursivelyHookCloseMenu(in: mainMenu)
+    }
+
+    private func isWindowMenu(_ menu: NSMenu) -> Bool {
+        if NSApp.windowsMenu === menu { return true }
+        return menu.items.contains { $0.action == #selector(NSWindow.performMiniaturize(_:)) }
+    }
+
+    private func isFileMenu(_ menu: NSMenu) -> Bool {
+        if isWindowMenu(menu) { return false }
+        let titles: Set<String> = ["File", "文件", "檔案"]
+        if titles.contains(menu.title) { return true }
+        return menu.items.contains { $0.action == #selector(NSWindow.performClose(_:)) }
+    }
+
+    private func isHelpMenu(_ menu: NSMenu) -> Bool {
+        if NSApp.helpMenu === menu { return true }
+        let titles: Set<String> = ["Help", "帮助", "輔助說明"]
+        if titles.contains(menu.title) { return true }
+        return menu.items.contains { $0.action == #selector(NSApplication.showHelp(_:)) }
+    }
+
+    private func isEditMenu(_ menu: NSMenu) -> Bool {
+        let titles: Set<String> = ["Edit", "编辑", "編輯"]
+        if titles.contains(menu.title) { return true }
+        return menu.items.contains {
+            $0.action == #selector(NSText.copy(_:)) || $0.action == #selector(NSText.paste(_:))
+        }
+    }
+
+    private func isViewMenu(_ menu: NSMenu) -> Bool {
+        let titles: Set<String> = ["View", "显示", "顯示方式"]
+        if titles.contains(menu.title) { return true }
+        return menu.items.contains { $0.action == #selector(NSWindow.toggleFullScreen(_:)) }
+    }
+
+    private func trimEditMenu(_ menu: NSMenu) {
+        let allowedSelectors: Set<Selector> = [
+            #selector(NSText.cut(_:)),
+            #selector(NSText.copy(_:)),
+            #selector(NSText.paste(_:)),
+            #selector(NSText.delete(_:)),
+            #selector(NSResponder.selectAll(_:)),
+        ]
+        for item in menu.items {
+            if item.isSeparatorItem { continue }
+            guard let act = item.action, allowedSelectors.contains(act) else {
+                menu.removeItem(item)
+                continue
+            }
+        }
+        normalizeSeparators(in: menu)
+    }
+
+    private func trimViewMenu(_ menu: NSMenu) {
+        for item in menu.items {
+            if item.isSeparatorItem { continue }
+            if item.action != #selector(NSWindow.toggleFullScreen(_:)) {
+                menu.removeItem(item)
+            }
+        }
+        normalizeSeparators(in: menu)
+    }
+
+    private func trimWindowMenu(_ menu: NSMenu) {
+        for item in menu.items {
+            if item.isSeparatorItem { continue }
+            if let act = item.action {
+                let name = NSStringFromSelector(act)
+                if name.contains("Tab")
+                    || name == "mergeAllWindows:"
+                    || name == "toggleToolbarShown:"
+                    || name == "runToolbarCustomizationPalette:" {
+                    menu.removeItem(item)
+                }
+            }
+        }
+
+        // Ensure a single managed Close Window (Cmd+W) item lives in Window menu.
+        let closeTitle = session?.l10n.menuCloseWindow ?? "Close Window"
+        if let existing = menu.items.first(where: { $0.tag == Self.closeWindowMenuItemTag }) {
+            existing.title = closeTitle
+            existing.target = self
+            existing.action = #selector(handleCloseMenuAction(_:))
+        } else {
+            let closeItem = NSMenuItem(
+                title: closeTitle,
+                action: #selector(handleCloseMenuAction(_:)),
+                keyEquivalent: "w"
+            )
+            closeItem.keyEquivalentModifierMask = [.command]
+            closeItem.target = self
+            closeItem.tag = Self.closeWindowMenuItemTag
+
+            if let zoomIdx = menu.items.firstIndex(where: { $0.action == #selector(NSWindow.performZoom(_:)) }) {
+                menu.insertItem(closeItem, at: zoomIdx + 1)
+            } else if let minIdx = menu.items.firstIndex(where: { $0.action == #selector(NSWindow.performMiniaturize(_:)) }) {
+                menu.insertItem(closeItem, at: minIdx + 1)
+            } else {
+                menu.insertItem(closeItem, at: 0)
+            }
+        }
+
+        normalizeSeparators(in: menu)
+    }
+
+    private func normalizeSeparators(in menu: NSMenu) {
+        // Remove leading separators
+        while let first = menu.items.first, first.isSeparatorItem {
+            menu.removeItem(first)
+        }
+        // Remove trailing separators
+        while let last = menu.items.last, last.isSeparatorItem {
+            menu.removeItem(last)
+        }
+        // Collapse consecutive separators
+        var prevWasSep = false
+        for item in menu.items {
+            if item.isSeparatorItem {
+                if prevWasSep {
+                    menu.removeItem(item)
+                } else {
+                    prevWasSep = true
+                }
+            } else {
+                prevWasSep = false
+            }
+        }
+    }
+
+    private func recursivelyHookCloseMenu(in menu: NSMenu) {
+        for item in menu.items {
+            if item.action == #selector(NSWindow.performClose(_:)) {
+                item.target = self
+                item.action = #selector(handleCloseMenuAction(_:))
+            }
+            if let sub = item.submenu {
+                recursivelyHookCloseMenu(in: sub)
+            }
+        }
+    }
+
+    private func hookCloseButton(for window: NSWindow) {
+        guard let closeButton = window.standardWindowButton(.closeButton) else { return }
+        closeButton.target = self
+        closeButton.action = #selector(handleCloseButtonAction(_:))
+    }
+
+    private func removeWindowObservers() {
+        let nc = NotificationCenter.default
+        for obs in windowObservers {
+            nc.removeObserver(obs)
+        }
+        windowObservers.removeAll()
+    }
+
+    private func resolveMainWindow() -> NSWindow? {
+        if let mainWindow = mainWindow {
+            return mainWindow
+        }
+        if let key = NSApp.keyWindow, !(key is NSPanel) {
+            return key
+        }
+        if let main = NSApp.mainWindow, !(main is NSPanel) {
+            return main
+        }
+        return NSApp.windows.first { !($0 is NSPanel) && $0.canBecomeMain }
+    }
+
+    @objc private func handleCloseMenuAction(_ sender: Any?) {
+        requestCloseCurrentWindow()
+    }
+
+    @objc private func handleCloseButtonAction(_ sender: Any?) {
+        requestCloseCurrentWindow()
+    }
+
+    func requestCloseCurrentWindow() {
+        guard let session = session else {
+            resolveMainWindow()?.close()
+            return
+        }
+
+        // Home screen (disconnected): close directly without extra confirmation.
+        guard session.isConnected else {
+            resolveMainWindow()?.close()
+            return
+        }
+
+        guard !isShowingCloseAlert && !isShowingQuitAlert else { return }
+        isShowingCloseAlert = true
+
+        session.showStatsPopover = false
+        session.metalView.releaseAllPressedKeys()
+        session.metalView.setRelativeMouseMode(false)
+
+        let l10n = session.l10n
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = l10n.alertDisconnectTitle
+        alert.informativeText = l10n.alertDisconnectMessage
+        alert.addButton(withTitle: l10n.alertDisconnectConfirm)
+        let cancelBtn = alert.addButton(withTitle: l10n.alertCancel)
+        cancelBtn.keyEquivalent = "\u{1b}"
+
+        let completion: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard let self = self else { return }
+            self.isShowingCloseAlert = false
+            guard let session = self.session else { return }
+            if response == .alertFirstButtonReturn {
+                ClientLogger.shared.info("User confirmed disconnect via close confirmation")
+                self.justDismissedCloseSheet = true
+                session.disconnect()
+            } else if session.isConnected {
+                DispatchQueue.main.async {
+                    session.metalView.window?.makeFirstResponder(session.metalView)
+                    session.metalView.restoreRelativeMouseIfNeeded()
+                }
+            }
+        }
+
+        if let win = resolveMainWindow() {
+            alert.beginSheetModal(for: win, completionHandler: completion)
+        } else {
+            completion(alert.runModal())
+        }
+    }
+
+    /// Automatically exits macOS native full screen when returning from an active stream
+    /// back to the home screen so the setup panel is shown in its normal window frame.
+    func exitFullScreenIfNeeded() {
+        // Quit flow already owns exiting full screen and presenting the quit confirmation alert.
+        guard !isShowingQuitAlert else {
+            justDismissedCloseSheet = false
+            return
+        }
+        guard let win = resolveMainWindow() else {
+            justDismissedCloseSheet = false
+            return
+        }
+
+        let hadSheet = justDismissedCloseSheet || (win.attachedSheet != nil)
+        justDismissedCloseSheet = false
+
+        guard win.styleMask.contains(.fullScreen), !isExitingFullScreen else { return }
+
+        // Wait briefly if a confirmation sheet just dismissed so AppKit does not ignore toggleFullScreen(_:).
+        if hadSheet {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self, weak win] in
+                guard let self = self, let win = win else { return }
+                self.performExitFullScreenWhenReady(window: win, remainingAttempts: 6)
+            }
+        } else {
+            DispatchQueue.main.async { [weak self, weak win] in
+                guard let self = self, let win = win else { return }
+                self.performExitFullScreenWhenReady(window: win, remainingAttempts: 6)
+            }
+        }
+    }
+
+    private func performExitFullScreenWhenReady(window win: NSWindow, remainingAttempts: Int) {
+        guard !isShowingQuitAlert else { return }
+        guard session?.isConnected != true else { return }
+        guard win.styleMask.contains(.fullScreen), !isExitingFullScreen else { return }
+
+        if win.attachedSheet != nil && remainingAttempts > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak win] in
+                guard let self = self, let win = win else { return }
+                self.performExitFullScreenWhenReady(window: win, remainingAttempts: remainingAttempts - 1)
+            }
+            return
+        }
+
+        isExitingFullScreen = true
+        ClientLogger.shared.info("Stream disconnected in full screen: exiting full screen for home screen")
+        win.toggleFullScreen(nil)
+
+        // Safety reset in case AppKit declines or drops the exit full-screen transition.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.isExitingFullScreen = false
+        }
+    }
+
+    private func clearPendingQuitFullScreenObserver() {
+        if let obs = pendingQuitFullScreenObserver {
+            NotificationCenter.default.removeObserver(obs)
+            pendingQuitFullScreenObserver = nil
+        }
+    }
+
+    private func presentQuitAlertAfterExitingFullScreen(window: NSWindow, l10n: L10n) {
+        clearPendingQuitFullScreenObserver()
+        pendingQuitFullScreenDone = false
+
+        pendingQuitFullScreenObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didExitFullScreenNotification,
+            object: window,
+            queue: .main
+        ) { [weak self, weak window] _ in
+            Task { @MainActor in
+                self?.finishPendingQuitFullScreen(window: window, l10n: l10n)
+            }
+        }
+
+        if !isExitingFullScreen {
+            isExitingFullScreen = true
+            window.toggleFullScreen(nil)
+        }
+
+        // Fallback in case the full-screen exit notification is delayed or skipped.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self, weak window] in
+            self?.finishPendingQuitFullScreen(window: window, l10n: l10n)
+        }
+    }
+
+    private func finishPendingQuitFullScreen(window: NSWindow?, l10n: L10n) {
+        guard !pendingQuitFullScreenDone else { return }
+        pendingQuitFullScreenDone = true
+        isExitingFullScreen = false
+        clearPendingQuitFullScreenObserver()
+        presentQuitConfirmationAlert(window: window, l10n: l10n)
+    }
+
+    private func presentQuitConfirmationAlert(window: NSWindow?, l10n: L10n) {
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = l10n.alertQuitTitle
+        alert.informativeText = l10n.alertQuitMessage
+        alert.addButton(withTitle: l10n.alertQuitConfirm)
+        let cancelBtn = alert.addButton(withTitle: l10n.alertCancel)
+        cancelBtn.keyEquivalent = "\u{1b}"
+
+        let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            self?.isShowingQuitAlert = false
+            let shouldQuit = (response == .alertFirstButtonReturn)
+            ClientLogger.shared.info("Quit confirmation result: \(shouldQuit ? "quit" : "stay on home screen")")
+            NSApp.reply(toApplicationShouldTerminate: shouldQuit)
+        }
+
+        if let win = window, win.isVisible {
+            alert.beginSheetModal(for: win, completionHandler: finish)
+        } else {
+            finish(alert.runModal())
+        }
+    }
+}
+
+@main
+struct NNStreamApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var session = StreamSession()
+
+    var body: some Scene {
+        let l10n = session.l10n
+        WindowGroup("nnStream") {
+            ContentView(session: session, appDelegate: appDelegate)
+                .frame(minWidth: 960, minHeight: 620)
+                .onAppear {
+                    NSApp.setActivationPolicy(.regular)
+                    NSApp.activate(ignoringOtherApps: true)
+                    DispatchQueue.main.async {
+                        appDelegate.attach(session: session)
+                    }
+                }
+        }
+        .commands {
+            // Remove unused default SwiftUI command groups for this single-session streaming app.
+            CommandGroup(replacing: .newItem) {}
+            CommandGroup(replacing: .saveItem) {}
+            CommandGroup(replacing: .printItem) {}
+            CommandGroup(replacing: .importExport) {}
+            CommandGroup(replacing: .undoRedo) {}
+            CommandGroup(replacing: .textFormatting) {}
+            CommandGroup(replacing: .toolbar) {}
+            CommandGroup(replacing: .sidebar) {}
+            CommandGroup(replacing: .help) {}
+
+            CommandMenu(l10n.menuStreamControl) {
+                Button(session.relativeMouseActive ? l10n.menuExitMouseLock : l10n.menuEnterMouseLock) {
+                    session.metalView.setRelativeMouseMode(!session.relativeMouseActive)
+                }
+                .keyboardShortcut("g", modifiers: [.command, .option])
+                .disabled(!session.isConnected)
+
+                Button(session.showStatsHud ? l10n.menuHideHud : l10n.menuShowHud) {
+                    session.showStatsHud.toggle()
+                    if !session.showStatsHud {
+                        session.showStatsPopover = false
+                    }
+                }
+                .keyboardShortcut("o", modifiers: [.command, .option])
+                .disabled(!session.isConnected)
+
+                Button(l10n.menuShowStats) {
+                    if session.showStatsHud {
+                        session.showStatsPopover.toggle()
+                    } else {
+                        session.statusBar.togglePopover(nil)
+                    }
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option])
+                .disabled(!session.isConnected)
+
+                Button(l10n.menuRequestIdr) {
+                    session.core.requestIdr()
+                }
+                .keyboardShortcut("r", modifiers: [.command, .option])
+                .disabled(!session.isConnected)
+
+                Divider()
+
+                Button(l10n.menuOpenLog) {
+                    ClientLogger.shared.openLogFile()
+                }
+
+                Button(l10n.menuDisconnect) {
+                    session.disconnect()
+                }
+                .keyboardShortcut("e", modifiers: [.command, .option])
+                .disabled(!session.isConnected)
+            }
+        }
+    }
+}
+
+@MainActor
+final class StatusBarController: NSObject, NSPopoverDelegate {
+    private var statusItem: NSStatusItem?
+    private var popover: NSPopover?
+    private weak var session: StreamSession?
+
+    func update(connected: Bool, session: StreamSession) {
+        self.session = session
+        if connected {
+            if let existing = statusItem {
+                existing.button?.toolTip = session.l10n.statusBarTooltip
+                return
+            }
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            if let button = item.button {
+                button.image = NSImage(systemSymbolName: "display", accessibilityDescription: "nnStream")
+                button.image?.isTemplate = true
+                button.toolTip = session.l10n.statusBarTooltip
+                button.target = self
+                button.action = #selector(togglePopover(_:))
+            }
+            let pop = NSPopover()
+            pop.behavior = .transient
+            pop.delegate = self
+            pop.contentViewController = NSHostingController(rootView: StreamStatsPopover(session: session))
+            self.statusItem = item
+            self.popover = pop
+        } else {
+            popover?.performClose(nil)
+            popover = nil
+            if let item = statusItem {
+                NSStatusBar.system.removeStatusItem(item)
+                statusItem = nil
+            }
+        }
+    }
+
+    @objc func togglePopover(_ sender: AnyObject?) {
+        guard let pop = popover, let button = statusItem?.button else { return }
+        if pop.isShown {
+            pop.performClose(sender)
+        } else {
+            pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        guard let session = session, session.isConnected else { return }
+        DispatchQueue.main.async {
+            session.metalView.window?.makeFirstResponder(session.metalView)
+        }
+    }
+}
+
+struct ContentView: View {
+    @ObservedObject var session: StreamSession
+    let appDelegate: AppDelegate
+
+    private var l10n: L10n { session.l10n }
+
+    var body: some View {
+        Group {
+            if session.isConnected {
+                ZStack(alignment: .topLeading) {
+                    MetalStreamView(viewRef: session.metalView)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if session.showStatsHud {
+                        Button {
+                            session.showStatsPopover.toggle()
+                        } label: {
+                            minimalHudPill
+                        }
+                        .buttonStyle(.plain)
+                        .help(l10n.hudPillTooltip)
+                        .popover(isPresented: $session.showStatsPopover, arrowEdge: .bottom) {
+                            StreamStatsPopover(session: session)
+                        }
+                        .padding(12)
+                        .allowsHitTesting(!session.relativeMouseActive)
+                    }
+                }
+                .background(Color.black)
+            } else {
+                setupPanel
+            }
+        }
+        .navigationTitle(session.isConnected ? "nnStream · \(session.hostAddress)" : "nnStream")
+        .onChange(of: session.isConnected) { wasConnected, connected in
+            if !connected {
+                session.showStatsPopover = false
+            }
+            session.statusBar.update(connected: connected, session: session)
+            DispatchQueue.main.async {
+                appDelegate.pruneMainMenu()
+                if wasConnected && !connected {
+                    appDelegate.exitFullScreenIfNeeded()
+                }
+            }
+        }
+        .onChange(of: session.appLanguage) { _, _ in
+            DispatchQueue.main.async {
+                appDelegate.pruneMainMenu()
+            }
+        }
+        .onChange(of: session.showStatsPopover) { _, shown in
+            if !shown && session.isConnected {
+                DispatchQueue.main.async {
+                    session.metalView.window?.makeFirstResponder(session.metalView)
+                }
+            }
+        }
+    }
+
+    private var minimalHudPill: some View {
+        HStack(spacing: 8) {
+            Text(String(format: "%.0f FPS", session.stats.fps))
+                .fontWeight(.medium)
+            Text("·")
+                .foregroundStyle(.secondary)
+            Text(session.formattedTotalLatency)
+            Text("·")
+                .foregroundStyle(.secondary)
+            Text(String(format: "%.0f Mbps", session.stats.bitrateMbps))
+            if session.relativeMouseActive {
+                Text("·")
+                    .foregroundStyle(.secondary)
+                Image(systemName: "computermouse.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.green)
+            }
+        }
+        .font(.system(size: 11, design: .monospaced))
+        .foregroundStyle(.primary.opacity(0.85))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 0.5))
+    }
+
+    private var setupPanel: some View {
+        let labelWidth: CGFloat = l10n.isChinese ? 112 : 136
+        let controlWidth: CGFloat = 340
+        let sliderWidth: CGFloat = 260
+        let valueWidth: CGFloat = 72
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("nnStream")
+                            .font(.system(size: 28, weight: .bold))
+                        Text(l10n.subtitle)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 6) {
+                        Menu {
+                            ForEach(AppLanguage.allCases) { lang in
+                                Button {
+                                    session.appLanguage = lang
+                                } label: {
+                                    if session.appLanguage == lang {
+                                        Label(lang.menuTitle(isChinese: l10n.isChinese), systemImage: "checkmark")
+                                    } else {
+                                        Text(lang.menuTitle(isChinese: l10n.isChinese))
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(session.appLanguage.shortTitle(isChinese: l10n.isChinese), systemImage: "globe")
+                                .font(.caption)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help(l10n.languageTooltip)
+
+                        Text(session.statusMessage)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                GroupBox(l10n.groupTarget) {
+                    HStack(spacing: 12) {
+                        TextField(l10n.hostPlaceholder, text: $session.hostAddress)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: .infinity)
+
+                        Button(l10n.connectButton) {
+                            session.connect()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .disabled(session.hostAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                GroupBox(l10n.groupQuality) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(spacing: 16) {
+                            Text(l10n.labelResolution)
+                                .frame(width: labelWidth, alignment: .leading)
+                            Picker("", selection: $session.resolutionPreset) {
+                                ForEach(ResolutionPreset.allCases) { preset in
+                                    Text(preset.displayName(l10n: l10n)).tag(preset)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: controlWidth)
+                        }
+
+                        if session.resolutionPreset == .custom {
+                            HStack(spacing: 16) {
+                                Text(l10n.labelCustomSize)
+                                    .frame(width: labelWidth, alignment: .leading)
+                                HStack(spacing: 8) {
+                                    TextField(l10n.placeholderWidth, value: $session.customWidth, format: .number)
+                                        .textFieldStyle(.roundedBorder)
+                                        .frame(width: 100)
+                                    Text("×")
+                                        .foregroundStyle(.secondary)
+                                    TextField(l10n.placeholderHeight, value: $session.customHeight, format: .number)
+                                        .textFieldStyle(.roundedBorder)
+                                        .frame(width: 100)
+                                    Spacer(minLength: 0)
+                                }
+                                .frame(width: controlWidth)
+                            }
+                        }
+
+                        HStack(spacing: 16) {
+                            Text(l10n.labelFec)
+                                .frame(width: labelWidth, alignment: .leading)
+                            Picker("", selection: $session.fecPercent) {
+                                Text(l10n.fecOff).tag(0)
+                                Text(l10n.fecLight).tag(10)
+                                Text(l10n.fecMedium).tag(15)
+                                Text(l10n.fecStrong).tag(20)
+                            }
+                            .labelsHidden()
+                            .frame(width: controlWidth)
+                        }
+
+                        HStack(spacing: 16) {
+                            Text(l10n.labelTargetFps)
+                                .frame(width: labelWidth, alignment: .leading)
+                            Picker("", selection: $session.targetFps) {
+                                Text("30 Hz").tag(30)
+                                Text("60 Hz").tag(60)
+                                Text("90 Hz").tag(90)
+                                Text("120 Hz").tag(120)
+                                Text("144 Hz").tag(144)
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .frame(width: controlWidth)
+                        }
+
+                        Divider()
+                            .opacity(0.4)
+
+                        HStack(spacing: 16) {
+                            Text(l10n.labelTargetBitrate)
+                                .frame(width: labelWidth, alignment: .leading)
+                            HStack(spacing: 8) {
+                                Slider(value: $session.bitrateMbps, in: 20...300, step: 10)
+                                    .frame(width: sliderWidth)
+                                Text("\(Int(session.bitrateMbps)) Mbps")
+                                    .monospacedDigit()
+                                    .frame(width: valueWidth, alignment: .trailing)
+                            }
+                            .frame(width: controlWidth, alignment: .leading)
+                        }
+
+                        HStack(spacing: 16) {
+                            Text(l10n.labelBrightness)
+                                .frame(width: labelWidth, alignment: .leading)
+                            HStack(spacing: 8) {
+                                Slider(value: $session.brightnessScale, in: 0.7...1.5, step: 0.05)
+                                    .frame(width: sliderWidth)
+                                    .onChange(of: session.brightnessScale) { _, newVal in
+                                        session.metalView.updateColorCalibration(
+                                            sdrWhiteNits: Float(session.hostSdrWhiteNits),
+                                            brightnessScale: Float(newVal)
+                                        )
+                                    }
+                                Text(String(format: "%.2fx", session.brightnessScale))
+                                    .monospacedDigit()
+                                    .frame(width: valueWidth, alignment: .trailing)
+                            }
+                            .frame(width: controlWidth, alignment: .leading)
+                            .help(l10n.brightnessTooltip)
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                GroupBox(l10n.groupPeripherals) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Toggle(l10n.toggleHdr, isOn: $session.hdrEnabled)
+                        Toggle(l10n.toggleVirtualDisplay, isOn: $session.useVirtualDisplay)
+                        Toggle(l10n.toggleExclusiveVirtualDisplay, isOn: $session.exclusiveVirtualDisplay)
+                            .disabled(!session.useVirtualDisplay)
+                        Toggle(l10n.toggleLocalCursor, isOn: $session.localCursorEnabled)
+                        Toggle(l10n.toggleGamepad, isOn: $session.gamepadEnabled)
+                        Toggle(l10n.toggleSwapCmdCtrl, isOn: $session.swapCommandToCtrl)
+                        Toggle(l10n.toggleShowHud, isOn: $session.showStatsHud)
+
+                        if !session.gamepadManager.connectedControllerNames.isEmpty {
+                            Text(l10n.detectedControllers(session.gamepadManager.connectedControllerNames.joined(separator: ", ")))
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(24)
+            .frame(maxWidth: 660)
+            .frame(maxWidth: .infinity)
+        }
+    }
+}
+
+private struct StreamStatsPopover: View {
+    @ObservedObject var session: StreamSession
+
+    private var l10n: L10n { session.l10n }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(session.serverGpuName.isEmpty ? session.hostAddress : session.serverGpuName)
+                    .font(.headline)
+                    .lineLimit(1)
+                Text(session.activeModeSummary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
+                GridRow {
+                    metricCell(title: l10n.metricFps, value: String(format: "%.0f FPS", session.stats.fps))
+                    metricCell(title: l10n.metricBitrate, value: String(format: "%.1f Mbps", session.stats.bitrateMbps))
+                }
+                GridRow {
+                    metricCell(title: l10n.metricTotalLatency, value: session.formattedTotalLatency)
+                    metricCell(title: l10n.metricRtt, value: String(format: "%.2f ms", session.stats.rttMs))
+                }
+                GridRow {
+                    metricCell(title: l10n.metricHostEncode, value: String(format: "%.2f ms", session.stats.hostEncodeMs))
+                    metricCell(title: l10n.metricLocalDecode, value: String(format: "%.2f ms", session.stats.decodeMs))
+                }
+                GridRow {
+                    metricCell(title: l10n.metricFrameP95, value: String(format: "%.1f ms", session.stats.p95FrameIntervalMs))
+                    metricCell(
+                        title: l10n.metricFecCursor,
+                        value: "\(session.stats.fecRecoveredStripes) · \(session.relativeMouseActive ? l10n.cursorLocked : "0ms")"
+                    )
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(l10n.popoverBrightness)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(String(format: "%.2fx", session.brightnessScale))
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $session.brightnessScale, in: 0.7...1.5, step: 0.05)
+                    .controlSize(.small)
+                    .onChange(of: session.brightnessScale) { _, newVal in
+                        session.metalView.updateColorCalibration(
+                            sdrWhiteNits: Float(session.hostSdrWhiteNits),
+                            brightnessScale: Float(newVal)
+                        )
+                    }
+            }
+
+            HStack(spacing: 8) {
+                Toggle(l10n.popoverShowPill, isOn: $session.showStatsHud)
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                Spacer()
+                Button(l10n.popoverRequestIdr) {
+                    session.core.requestIdr()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            Divider()
+
+            Button {
+                session.showStatsPopover = false
+                session.disconnect()
+            } label: {
+                HStack {
+                    Image(systemName: "rectangle.portrait.and.arrow.right")
+                    Text(l10n.menuDisconnect)
+                    Spacer()
+                    Text("⌥⌘E")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+        }
+        .padding(14)
+        .frame(width: 280)
+    }
+
+    private func metricCell(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(.callout, design: .monospaced))
+                .fontWeight(.medium)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}

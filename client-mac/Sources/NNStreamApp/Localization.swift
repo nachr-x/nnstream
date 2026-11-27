@@ -1,0 +1,178 @@
+import Foundation
+
+enum AppLanguage: String, CaseIterable, Identifiable {
+    case system = "system"
+    case english = "en"
+    case chinese = "zh-Hans"
+
+    var id: String { rawValue }
+
+    var isChinese: Bool {
+        switch self {
+        case .chinese:
+            return true
+        case .english:
+            return false
+        case .system:
+            let preferred = Locale.preferredLanguages.first?.lowercased() ?? "en"
+            return preferred.hasPrefix("zh")
+        }
+    }
+
+    func menuTitle(isChinese uiChinese: Bool) -> String {
+        switch self {
+        case .system:
+            return uiChinese ? "跟随系统 (Auto)" : "Auto (System)"
+        case .english:
+            return "English"
+        case .chinese:
+            return "简体中文"
+        }
+    }
+
+    func shortTitle(isChinese uiChinese: Bool) -> String {
+        switch self {
+        case .system:
+            return uiChinese ? "自动" : "Auto"
+        case .english:
+            return "English"
+        case .chinese:
+            return "简体中文"
+        }
+    }
+}
+
+struct L10n {
+    let isChinese: Bool
+
+    private func t(_ zh: String, _ en: String) -> String {
+        isChinese ? zh : en
+    }
+
+    // Menu bar commands
+    var menuStreamControl: String { t("串流控制", "Stream") }
+    var menuExitMouseLock: String { t("退出鼠标锁定模式", "Release Mouse Lock") }
+    var menuEnterMouseLock: String { t("切换鼠标锁定模式", "Toggle Mouse Lock") }
+    var menuHideHud: String { t("隐藏左上角性能角标", "Hide Performance Pill") }
+    var menuShowHud: String { t("显示左上角性能角标", "Show Performance Pill") }
+    var menuShowStats: String { t("查看详细串流指标", "Show Stream Statistics") }
+    var menuRequestIdr: String { t("强制刷新关键帧 (IDR)", "Request Keyframe (IDR)") }
+    var menuOpenLog: String { t("打开运行日志", "Open Log File") }
+    var menuDisconnect: String { t("断开远程连接", "Disconnect") }
+    var menuCloseWindow: String { t("关闭窗口", "Close Window") }
+
+    // Status bar & HUD tooltips
+    var statusBarTooltip: String { t("nnStream 串流状态与控制", "nnStream Status & Controls") }
+    var hudPillTooltip: String { t("点击查看详细串流指标与控制 (⌥⌘I)", "Click for stream metrics and controls (⌥⌘I)") }
+    var languageTooltip: String { t("切换界面语言", "Switch interface language") }
+
+    // Header & status messages
+    var subtitle: String { t("Windows → macOS 超低延迟局域网串流", "Ultra-Low-Latency Windows → macOS LAN Streaming") }
+    var statusNotConnected: String { t("未连接", "Disconnected") }
+    var statusEnterHostIp: String { t("请输入 Windows 局域网 IP", "Enter your Windows LAN IP") }
+    var statusDisconnected: String { t("已断开连接", "Disconnected") }
+
+    func statusConnecting(_ host: String) -> String {
+        isChinese ? "正在连接 \(host)..." : "Connecting to \(host)..."
+    }
+
+    func statusConnected(gpu: String, width: UInt16, height: UInt16, fps: Int, bitrateMbps: Int) -> String {
+        isChinese
+            ? "已连接 \(gpu) · \(width)×\(height) @ \(fps)Hz · \(bitrateMbps)Mbps"
+            : "Connected to \(gpu) · \(width)×\(height) @ \(fps)Hz · \(bitrateMbps) Mbps"
+    }
+
+    // Connection group
+    var groupTarget: String { t("连接目标", "Connection Target") }
+    var hostPlaceholder: String { t("Windows 局域网 IP (如 192.168.1.100)", "Windows LAN IP (e.g. 192.168.1.100)") }
+    var connectButton: String { t("连接并启动串流", "Connect & Stream") }
+
+    // Quality & performance group
+    var groupQuality: String {
+        t("画质与性能配置（连接时自动下发 Windows）", "Video & Network Settings (Synced to Host on Connect)")
+    }
+    var labelResolution: String { t("分辨率", "Resolution") }
+    var labelCustomSize: String { t("自定义宽高", "Custom Size") }
+    var placeholderWidth: String { t("宽", "Width") }
+    var placeholderHeight: String { t("高", "Height") }
+    var presetCustom: String { t("自定义分辨率", "Custom Resolution") }
+
+    var labelFec: String { t("抗丢包 FEC 冗余", "FEC Redundancy") }
+    var fecOff: String { t("关闭 (0%)", "Off (0%)") }
+    var fecLight: String { t("轻量 (10% 推荐)", "Light (10% Recommended)") }
+    var fecMedium: String { t("增强 (15%)", "Enhanced (15%)") }
+    var fecStrong: String { t("强抗抖 (20%)", "Strong (20%)") }
+
+    var labelTargetFps: String { t("目标帧率", "Target Frame Rate") }
+    var labelTargetBitrate: String { t("目标码率", "Target Bitrate") }
+    var labelBrightness: String { t("画面亮度微调", "Brightness Scale") }
+    var brightnessTooltip: String {
+        t("自动同步 Windows SDR 白电平，可按需微调显示亮度倍率",
+          "Syncs Windows SDR white level automatically; fine-tune brightness multiplier as needed")
+    }
+
+    // Display, HDR & peripherals group
+    var groupPeripherals: String { t("虚拟屏、HDR 与外设透传", "Virtual Display, HDR & Input") }
+    var toggleHdr: String {
+        t("启用 10-bit HDR（HEVC Main10 + Metal EDR 点亮 XDR）",
+          "Enable 10-bit HDR (HEVC Main10 + Metal EDR)")
+    }
+    var toggleVirtualDisplay: String {
+        t("连接时自动启用虚拟屏",
+          "Enable virtual display on connect")
+    }
+    var toggleExclusiveVirtualDisplay: String {
+        t("虚拟屏独占为主显示器（自动禁用 HDMI 欺骗器并迁移所有窗口）",
+          "Exclusive virtual primary display (disables dummy plug & moves windows)")
+    }
+    var toggleLocalCursor: String {
+        t("桌面本地零延迟硬件光标渲染（隐藏视频流光标）",
+          "Zero-latency local hardware cursor (hides cursor in video stream)")
+    }
+    var toggleGamepad: String {
+        t("启用手柄透传（自动适配 Xbox / PS5 手柄 + 震动回传）",
+          "Enable gamepad passthrough (Xbox / PlayStation + rumble)")
+    }
+    var toggleSwapCmdCtrl: String {
+        t("将 Mac Command 键映射为 Windows Ctrl（日常操作习惯）",
+          "Map Mac Command key to Windows Ctrl")
+    }
+    var toggleShowHud: String {
+        t("串流时默认显示左上角精简性能卡片（点击展开详情，⌥⌘O 开关）",
+          "Show minimal performance pill while streaming (toggle with ⌥⌘O)")
+    }
+
+    func detectedControllers(_ names: String) -> String {
+        isChinese ? "已检测到手柄：\(names)" : "Detected controllers: \(names)"
+    }
+
+    // Popover stats
+    var metricFps: String { t("帧率", "Frame Rate") }
+    var metricBitrate: String { t("实时码率", "Live Bitrate") }
+    var metricTotalLatency: String { t("串流总延迟", "Est. Latency") }
+    var metricRtt: String { t("网络 RTT", "Network RTT") }
+    var metricHostEncode: String { t("宿主编码", "Host Encode") }
+    var metricLocalDecode: String { t("本地解码", "Local Decode") }
+    var metricFrameP95: String { t("帧间隔 P95", "Frame P95") }
+    var metricFecCursor: String { t("FEC / 光标", "FEC / Cursor") }
+    var cursorLocked: String { t("已锁定", "Locked") }
+    var popoverBrightness: String { t("画面亮度", "Brightness") }
+    var popoverShowPill: String { t("左上角卡片", "Overlay Pill") }
+    var popoverRequestIdr: String { t("刷新 IDR", "Force IDR") }
+
+    // Close / Quit confirmation dialogs
+    var alertDisconnectTitle: String { t("确定要断开当前串流吗？", "Disconnect Current Stream?") }
+    var alertDisconnectMessage: String {
+        t("断开后将返回 nnStream 主界面，不会关闭软件。",
+          "You will return to the nnStream home screen without quitting the app.")
+    }
+    var alertDisconnectConfirm: String { t("断开串流", "Disconnect") }
+
+    var alertQuitTitle: String { t("确定要退出 nnStream 吗？", "Quit nnStream?") }
+    var alertQuitMessage: String {
+        t("当前远程串流已断开。如需继续使用，请点击「取消」留在主界面。",
+          "Your remote stream has been disconnected. Click Cancel to stay on the home screen.")
+    }
+    var alertQuitConfirm: String { t("退出 nnStream", "Quit nnStream") }
+    var alertCancel: String { t("取消", "Cancel") }
+}

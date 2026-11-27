@@ -1,0 +1,75 @@
+name: Bug Report / 问题反馈
+description: Report a bug, black screen, crash, or hardware compatibility issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please include your GPU model, OS versions, and log files whenever possible — it helps diagnose hardware-specific issues much faster.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / 问题描述
+      description: Describe the issue and steps to reproduce it.
+      placeholder: e.g. Connected at 4K 120Hz HDR, screen stayed black after switching apps...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: gpu_vendor
+    attributes:
+      label: Windows GPU Vendor / Windows 显卡厂商
+      options:
+        - AMD (AMF)
+        - NVIDIA (NVENC)
+        - Intel Arc / iGPU (QSV)
+        - Multiple GPUs (e.g. iGPU + dGPU)
+        - Unknown
+    validations:
+      required: true
+
+  - type: input
+    id: gpu_model
+    attributes:
+      label: GPU Model & Driver Version / 显卡型号与驱动版本
+      placeholder: e.g. RTX 4070 Ti (566.14) / RX 7900 XT (25.3.1) / Arc A770
+    validations:
+      required: true
+
+  - type: input
+    id: win_version
+    attributes:
+      label: Windows Version / Windows 版本
+      placeholder: e.g. Windows 11 24H2 / Windows 10 22H2
+    validations:
+      required: true
+
+  - type: input
+    id: mac_env
+    attributes:
+      label: macOS Version & Chip / macOS 版本与芯片
+      placeholder: e.g. macOS 15.4 on M3 Pro MacBook Pro
+    validations:
+      required: true
+
+  - type: input
+    id: stream_settings
+    attributes:
+      label: Stream Settings / 串流配置
+      placeholder: e.g. 4K 120Hz, 150 Mbps, 10-bit HDR ON, Virtual Display ON, FEC 10%
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / 运行日志（非常重要）
+      description: |
+        Drag & drop log files directly into the box below to upload (`.log` / `.txt` / screenshots supported), or paste the relevant sections:
+        - **Windows Host**: click system tray icon → **Open Log File** (`C:\Program Files\nnStream\host.log`)
+        - **macOS Client**: menu bar **Stream → Open Log File** (`~/Library/Logs/nnStream/client.log`)
+
+        可直接将 `host.log` / `client.log` 拖入下方输入框上传附件（或粘贴关键日志内容）。
+      placeholder: Drag & drop host.log / client.log here, or paste relevant log lines...
+    validations:
+      required: true

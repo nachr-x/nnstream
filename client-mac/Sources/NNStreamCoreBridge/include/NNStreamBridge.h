@@ -1,0 +1,110 @@
+#import <Foundation/Foundation.h>
+#include <stdbool.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+typedef struct {
+    uint16_t width;
+    uint16_t height;
+    uint16_t fps;
+    uint16_t fecPercent;
+    uint32_t bitrateKbps;
+    bool hdrEnabled;
+    bool useVirtualDisplay;
+    bool exclusiveVirtualDisplay;
+    bool localCursorEnabled;
+    bool audioEnabled;
+    bool gamepadEnabled;
+} NNStreamConfigC;
+
+typedef struct {
+    double fps;
+    double bitrateMbps;
+    double avgFrameIntervalMs;
+    double p95FrameIntervalMs;
+    double rttMs;
+    double hostEncodeMs;
+    double decodeMs;
+    uint64_t fecRecoveredStripes;
+    uint64_t droppedFrames;
+} NNStreamStatsC;
+
+typedef struct {
+    bool hasVirtualDisplayDriver;
+    bool hasVigemDriver;
+} NNServerCapabilitiesC;
+
+typedef void (^NNVideoFrameHandler)(uint32_t frameId,
+                                    NSData *annexBData,
+                                    uint64_t captureTsUs,
+                                    double hostEncodeMs,
+                                    BOOL isIdr,
+                                    BOOL isHdr10);
+
+typedef void (^NNCursorShapeHandler)(BOOL visible,
+                                     BOOL hasBitmap,
+                                     uint16_t width,
+                                     uint16_t height,
+                                     int16_t hotspotX,
+                                     int16_t hotspotY,
+                                     NSData * _Nullable bgraData);
+
+typedef void (^NNGamepadRumbleHandler)(uint8_t controllerIndex,
+                                       uint8_t largeMotor,
+                                       uint8_t smallMotor);
+
+typedef void (^NNAudioFrameHandler)(NSData *pcmData,
+                                    uint16_t sampleRate,
+                                    uint8_t channels,
+                                    uint8_t format);
+
+typedef void (^NNDisplayColorInfoHandler)(uint16_t sdrWhiteNits,
+                                          uint16_t maxLuminanceNits,
+                                          BOOL hdrActive);
+
+typedef void (^NNDisconnectHandler)(NSString *reason);
+
+@interface NNStreamClientCore : NSObject
+
+@property (nonatomic, copy, nullable) NNVideoFrameHandler onVideoFrame;
+@property (nonatomic, copy, nullable) NNAudioFrameHandler onAudioFrame;
+@property (nonatomic, copy, nullable) NNCursorShapeHandler onCursorShape;
+@property (nonatomic, copy, nullable) NNGamepadRumbleHandler onGamepadRumble;
+@property (nonatomic, copy, nullable) NNDisplayColorInfoHandler onDisplayColorInfo;
+@property (nonatomic, copy, nullable) NNDisconnectHandler onDisconnected;
+
+@property (nonatomic, readonly) BOOL isConnected;
+@property (nonatomic, readonly, copy) NSString *serverGpuName;
+@property (nonatomic, readonly) NNServerCapabilitiesC serverCapabilities;
+
+- (BOOL)connectToHost:(NSString *)host
+          controlPort:(uint16_t)controlPort
+            mediaPort:(uint16_t)mediaPort
+               config:(NNStreamConfigC)config
+                error:(NSError * _Nullable * _Nullable)outError;
+
+- (void)updateConfig:(NNStreamConfigC)config;
+- (void)requestIdr;
+- (void)disconnect;
+
+// High-priority UDP input senders (non-blocking)
+- (void)sendMouseAbsX:(uint16_t)normX y:(uint16_t)normY;
+- (void)sendMouseRelDx:(int16_t)dx dy:(int16_t)dy;
+- (void)sendMouseButton:(uint8_t)button pressed:(BOOL)pressed;
+- (void)sendMouseWheelDx:(int16_t)dx dy:(int16_t)dy;
+- (void)sendKeyScancode:(uint16_t)scancode vkCode:(uint16_t)vkCode pressed:(BOOL)pressed extended:(BOOL)extended;
+- (void)sendGamepadIndex:(uint8_t)index
+                 buttons:(uint16_t)buttons
+             leftTrigger:(uint8_t)lt
+            rightTrigger:(uint8_t)rt
+                 thumbLX:(int16_t)lx
+                 thumbLY:(int16_t)ly
+                 thumbRX:(int16_t)rx
+                 thumbRY:(int16_t)ry;
+
+- (void)recordDecodedFrameBytes:(NSUInteger)bytes decodeMs:(double)decodeMs hostEncodeMs:(double)hostEncodeMs;
+- (NNStreamStatsC)statsSnapshot;
+
+@end
+
+NS_ASSUME_NONNULL_END

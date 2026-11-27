@@ -1,0 +1,30 @@
+# Build outputs
+build/
+.build/
+dist/
+cmake-build-*/
+out/
+*.exe
+*.pdb
+*.obj
+*.o
+*.a
+*.dylib
+*.dll
+*.lib
+*.dSYM/
+
+# IDE & OS
+.DS_Store
+.vscode/
+.idea/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+DerivedData/
+
+# Third-party downloaded SDKs & driver installers (cached locally)
+third_party/AMF/
+third_party/ViGEmClient/
+third_party/oneVPL/
+third_party/nv-codec-headers/
+third_party/drivers/

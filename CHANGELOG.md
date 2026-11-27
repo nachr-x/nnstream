@@ -1,0 +1,24 @@
+> **English** | [简体中文](CHANGELOG_CN.md)
+
+# Changelog
+
+All notable changes to `nnStream` are documented in this file.
+
+## [0.2.0] - 2026-11-28
+
+### Added
+- **Rebrand & Icons**: Renamed to `nnStream` (protocol magic `NNS1`) with official macOS / Windows icons and three-state tray status indicator.
+- **Multi-Vendor Hardware Encoding**: Added **AMD AMF**, **NVIDIA NVENC**, and **Intel QSV** (with Legacy Intel Media SDK fallback).
+- **10-bit HDR & Calibration**: Added 10-bit HDR streaming with automatic Windows SDR brightness sync and client brightness adjustment (plus one-click SDR toggle for non-HDR displays).
+- **Transport Resilience**: Added LAN Auto-MTU probing (1500B / 9000B jumbo frames) and configurable RS-FEC packet recovery.
+- **Installers & Git-Free Build**: Added Windows one-click installer/uninstaller (bundling ZakoVDD / ViGEmBus drivers and auto-start service), macOS `.dmg` drag-to-install image, and Git-free CMake dependency fetching on Windows.
+- **macOS Client & Bilingual UI**: Added 1080p–5K / 30–144Hz presets with persistent preferences, floating performance pill, menu bar controls, and full English / Simplified Chinese localization on both platforms.
+- **Logging & Open-Source Release**: Added persistent macOS client logs and millisecond timestamps in Windows `host.log`; licensed under GNU GPL v3.0 with bilingual documentation and roadmap.
+
+### Improved & Fixed
+- Added disconnect/quit confirmation guards for `⌘W`, close button, and `⌘Q` during active macOS streaming.
+- Automatically exit native full screen on macOS when disconnecting from a full-screen stream back to the home screen.
+- Streamlined the macOS menu bar and unified stream hotkeys under conflict-free `⌥⌘` shortcuts (`⌥⌘G` mouse lock, `⌥⌘E` disconnect).
+- Fixed black screen on display topology changes, duplicate cursors on game reconnect, gamepad disconnect after window switching, and stuck Windows modifier keys.
+- Fixed Retina cursor scaling/visibility, macOS titlebar/HUD clipping, and Windows 11 auto-hide taskbar races on reconnect (via 5-minute virtual display warm standby).
+- Fixed 5K / 4K ordering in the macOS resolution dropdown and cleared the default first-run host IP field.

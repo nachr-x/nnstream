@@ -1,0 +1,443 @@
+import Combine
+import Foundation
+import NNStreamCoreBridge
+
+enum ResolutionPreset: String, CaseIterable, Identifiable {
+    case xdr5K = "5K (5120×2880)"
+    case uhd4K = "4K (3840×2160)"
+    case qhd2K = "2K (2560×1440)"
+    case fhd1080p = "1080p (1920×1080)"
+    case custom = "自定义分辨率"
+
+    var id: String { rawValue }
+
+    func displayName(l10n: L10n) -> String {
+        switch self {
+        case .custom:
+            return l10n.presetCustom
+        default:
+            return rawValue
+        }
+    }
+
+    var storageKey: String {
+        switch self {
+        case .xdr5K: return "5k"
+        case .uhd4K: return "4k"
+        case .qhd2K: return "2k"
+        case .fhd1080p: return "1080p"
+        case .custom: return "custom"
+        }
+    }
+
+    init?(storageKey: String) {
+        switch storageKey {
+        case "5k": self = .xdr5K
+        case "4k": self = .uhd4K
+        case "2k": self = .qhd2K
+        case "1080p": self = .fhd1080p
+        case "custom": self = .custom
+        default:
+            if let byRaw = ResolutionPreset(rawValue: storageKey) {
+                self = byRaw
+            } else {
+                return nil
+            }
+        }
+    }
+
+    var dimensions: (UInt16, UInt16)? {
+        switch self {
+        case .xdr5K: return (5120, 2880)
+        case .uhd4K: return (3840, 2160)
+        case .qhd2K: return (2560, 1440)
+        case .fhd1080p: return (1920, 1080)
+        case .custom: return nil
+        }
+    }
+}
+
+private enum PrefsKey {
+    static let language = "nn.language"
+    static let host = "nn.host"
+    static let resolutionPreset = "nn.resolutionPreset"
+    static let customWidth = "nn.customWidth"
+    static let customHeight = "nn.customHeight"
+    static let targetFps = "nn.targetFps"
+    static let bitrateMbps = "nn.bitrateMbps"
+    static let fecPercent = "nn.fecPercent"
+    static let hdrEnabled = "nn.hdrEnabled"
+    static let brightnessScale = "nn.brightnessScale"
+    static let useVirtualDisplay = "nn.useVirtualDisplay"
+    static let exclusiveVirtualDisplay = "nn.exclusiveVirtualDisplay"
+    static let localCursorEnabled = "nn.localCursorEnabled"
+    static let gamepadEnabled = "nn.gamepadEnabled"
+    static let swapCommandToCtrl = "nn.swapCommandToCtrl"
+    static let showStatsHud = "nn.showStatsHud"
+}
+
+@MainActor
+final class StreamSession: ObservableObject {
+    private static let validFpsOptions: Set<Int> = [30, 60, 90, 120, 144]
+    private static let validFecOptions: Set<Int> = [0, 10, 15, 20]
+
+    private var isLoadingPreferences = true
+
+    // Interface language (Auto / English / Simplified Chinese)
+    @Published var appLanguage: AppLanguage = .system {
+        didSet {
+            savePref(appLanguage.rawValue, forKey: PrefsKey.language)
+            if !isConnected && (statusMessage == "未连接" || statusMessage == "Disconnected" ||
+                                statusMessage == "已断开连接" || statusMessage == "请输入 Windows 局域网 IP" ||
+                                statusMessage == "Enter your Windows LAN IP") {
+                statusMessage = l10n.statusNotConnected
+            }
+        }
+    }
+
+    var l10n: L10n { L10n(isChinese: appLanguage.isChinese) }
+
+    // Configurable connection & stream parameters
+    @Published var hostAddress: String = ""
+    @Published var resolutionPreset: ResolutionPreset = .uhd4K {
+        didSet { savePref(resolutionPreset.storageKey, forKey: PrefsKey.resolutionPreset) }
+    }
+    @Published var customWidth: Int = 3840 {
+        didSet { savePref(customWidth, forKey: PrefsKey.customWidth) }
+    }
+    @Published var customHeight: Int = 2160 {
+        didSet { savePref(customHeight, forKey: PrefsKey.customHeight) }
+    }
+    @Published var targetFps: Int = 120 {
+        didSet { savePref(targetFps, forKey: PrefsKey.targetFps) }
+    }
+    @Published var bitrateMbps: Double = 200 {
+        didSet { savePref(bitrateMbps, forKey: PrefsKey.bitrateMbps) }
+    }
+    @Published var fecPercent: Int = 10 {
+        didSet { savePref(fecPercent, forKey: PrefsKey.fecPercent) }
+    }
+    @Published var hdrEnabled: Bool = true {
+        didSet { savePref(hdrEnabled, forKey: PrefsKey.hdrEnabled) }
+    }
+    @Published var brightnessScale: Double = 1.0 {
+        didSet { savePref(brightnessScale, forKey: PrefsKey.brightnessScale) }
+    }
+    @Published var hostSdrWhiteNits: Int = 80
+    @Published var useVirtualDisplay: Bool = true {
+        didSet { savePref(useVirtualDisplay, forKey: PrefsKey.useVirtualDisplay) }
+    }
+    @Published var exclusiveVirtualDisplay: Bool = true {
+        didSet { savePref(exclusiveVirtualDisplay, forKey: PrefsKey.exclusiveVirtualDisplay) }
+    }
+    @Published var localCursorEnabled: Bool = true {
+        didSet { savePref(localCursorEnabled, forKey: PrefsKey.localCursorEnabled) }
+    }
+    @Published var gamepadEnabled: Bool = true {
+        didSet { savePref(gamepadEnabled, forKey: PrefsKey.gamepadEnabled) }
+    }
+    @Published var swapCommandToCtrl: Bool = false {
+        didSet { savePref(swapCommandToCtrl, forKey: PrefsKey.swapCommandToCtrl) }
+    }
+    @Published var showStatsHud: Bool = true {
+        didSet { savePref(showStatsHud, forKey: PrefsKey.showStatsHud) }
+    }
+
+    // Live runtime state
+    @Published var isConnected: Bool = false
+    @Published var relativeMouseActive: Bool = false
+    @Published var showStatsPopover: Bool = false
+    @Published var statusMessage: String = "未连接"
+    @Published var serverGpuName: String = ""
+    @Published var stats: NNStreamStatsC = NNStreamStatsC()
+
+    let core = NNStreamClientCore()
+    let metalView = MetalStreamNSView(frame: .zero)
+    let gamepadManager = GamepadManager()
+    let audioPlayer = AudioPlayer()
+    let statusBar = StatusBarController()
+
+    private var decoder: VideoDecoder?
+    private var statsTimer: Timer?
+
+    init() {
+        loadPreferences()
+        metalView.core = core
+        metalView.onRelativeModeChanged = { [weak self] active in
+            Task { @MainActor in
+                self?.relativeMouseActive = active
+            }
+        }
+        gamepadManager.startMonitoring()
+    }
+
+    private func savePref(_ value: Any, forKey key: String) {
+        guard !isLoadingPreferences else { return }
+        UserDefaults.standard.set(value, forKey: key)
+    }
+
+    private func loadPreferences() {
+        isLoadingPreferences = true
+        defer { isLoadingPreferences = false }
+
+        let defaults = UserDefaults.standard
+        if let rawLang = defaults.string(forKey: PrefsKey.language),
+           let lang = AppLanguage(rawValue: rawLang) {
+            appLanguage = lang
+        }
+        statusMessage = l10n.statusNotConnected
+
+        hostAddress = defaults.string(forKey: PrefsKey.host) ?? ""
+
+        if let rawPreset = defaults.string(forKey: PrefsKey.resolutionPreset),
+           let preset = ResolutionPreset(storageKey: rawPreset) {
+            resolutionPreset = preset
+        }
+
+        if defaults.object(forKey: PrefsKey.customWidth) != nil {
+            customWidth = max(640, min(7680, defaults.integer(forKey: PrefsKey.customWidth)))
+        }
+        if defaults.object(forKey: PrefsKey.customHeight) != nil {
+            customHeight = max(480, min(4320, defaults.integer(forKey: PrefsKey.customHeight)))
+        }
+
+        if defaults.object(forKey: PrefsKey.targetFps) != nil {
+            let savedFps = defaults.integer(forKey: PrefsKey.targetFps)
+            if Self.validFpsOptions.contains(savedFps) {
+                targetFps = savedFps
+            }
+        }
+
+        if defaults.object(forKey: PrefsKey.bitrateMbps) != nil {
+            let savedBitrate = defaults.double(forKey: PrefsKey.bitrateMbps)
+            let clamped = max(20.0, min(300.0, (savedBitrate / 10.0).rounded() * 10.0))
+            bitrateMbps = clamped
+        }
+
+        if defaults.object(forKey: PrefsKey.fecPercent) != nil {
+            let savedFec = defaults.integer(forKey: PrefsKey.fecPercent)
+            if Self.validFecOptions.contains(savedFec) {
+                fecPercent = savedFec
+            }
+        }
+
+        if defaults.object(forKey: PrefsKey.hdrEnabled) != nil {
+            hdrEnabled = defaults.bool(forKey: PrefsKey.hdrEnabled)
+        }
+
+        if defaults.object(forKey: PrefsKey.brightnessScale) != nil {
+            let savedScale = defaults.double(forKey: PrefsKey.brightnessScale)
+            let clamped = max(0.7, min(1.5, (savedScale * 20.0).rounded() / 20.0))
+            brightnessScale = clamped
+        }
+
+        if defaults.object(forKey: PrefsKey.useVirtualDisplay) != nil {
+            useVirtualDisplay = defaults.bool(forKey: PrefsKey.useVirtualDisplay)
+        }
+        if defaults.object(forKey: PrefsKey.exclusiveVirtualDisplay) != nil {
+            exclusiveVirtualDisplay = defaults.bool(forKey: PrefsKey.exclusiveVirtualDisplay)
+        }
+        if defaults.object(forKey: PrefsKey.localCursorEnabled) != nil {
+            localCursorEnabled = defaults.bool(forKey: PrefsKey.localCursorEnabled)
+        }
+        if defaults.object(forKey: PrefsKey.gamepadEnabled) != nil {
+            gamepadEnabled = defaults.bool(forKey: PrefsKey.gamepadEnabled)
+        }
+        if defaults.object(forKey: PrefsKey.swapCommandToCtrl) != nil {
+            swapCommandToCtrl = defaults.bool(forKey: PrefsKey.swapCommandToCtrl)
+        }
+        if defaults.object(forKey: PrefsKey.showStatsHud) != nil {
+            showStatsHud = defaults.bool(forKey: PrefsKey.showStatsHud)
+        }
+    }
+
+    var effectiveDimensions: (UInt16, UInt16) {
+        if let preset = resolutionPreset.dimensions {
+            return preset
+        }
+        let w = UInt16(clamping: max(640, min(7680, customWidth)))
+        let h = UInt16(clamping: max(480, min(4320, customHeight)))
+        return (w, h)
+    }
+
+    var activeModeSummary: String {
+        let (w, h) = effectiveDimensions
+        let hdrTag = hdrEnabled ? "10-bit HDR" : "8-bit SDR"
+        return "\(w)×\(h) · \(targetFps)Hz · \(hdrTag)"
+    }
+
+    var hasActiveFrameLatency: Bool {
+        stats.fps > 0 && (stats.hostEncodeMs > 0 || stats.decodeMs > 0)
+    }
+
+    /// Estimated one-way end-to-end streaming pipeline latency: capture+encode + (RTT/2) + decode.
+    var estimatedTotalLatencyMs: Double {
+        if hasActiveFrameLatency {
+            return stats.hostEncodeMs + (stats.rttMs * 0.5) + stats.decodeMs
+        }
+        return stats.rttMs
+    }
+
+    var formattedTotalLatency: String {
+        String(format: "%.1f ms", estimatedTotalLatencyMs)
+    }
+
+    func buildConfigC() -> NNStreamConfigC {
+        let (w, h) = effectiveDimensions
+        return NNStreamConfigC(
+            width: w,
+            height: h,
+            fps: UInt16(clamping: targetFps),
+            fecPercent: UInt16(clamping: fecPercent),
+            bitrateKbps: UInt32(bitrateMbps * 1000.0),
+            hdrEnabled: hdrEnabled,
+            useVirtualDisplay: useVirtualDisplay,
+            exclusiveVirtualDisplay: exclusiveVirtualDisplay,
+            localCursorEnabled: localCursorEnabled,
+            audioEnabled: true,
+            gamepadEnabled: gamepadEnabled
+        )
+    }
+
+    func connect() {
+        let targetHost = hostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetHost.isEmpty else {
+            statusMessage = l10n.statusEnterHostIp
+            return
+        }
+        hostAddress = targetHost
+        UserDefaults.standard.set(targetHost, forKey: PrefsKey.host)
+        metalView.swapCommandToCtrl = swapCommandToCtrl
+        statusMessage = l10n.statusConnecting(targetHost)
+        let (reqW, reqH) = effectiveDimensions
+        ClientLogger.shared.info(
+            "Connecting to \(targetHost):48990 (mode=\(reqW)x\(reqH)@\(targetFps)Hz bitrate=\(Int(bitrateMbps))Mbps fec=\(fecPercent)% hdr=\(hdrEnabled) vdd=\(useVirtualDisplay)/excl=\(exclusiveVirtualDisplay))"
+        )
+
+        let view = metalView
+        let clientCore = core
+        decoder = VideoDecoder { pixelBuffer, isHdr10, decodeMs, frameBytes, hostEncodeMs in
+            view.enqueueFrame(pixelBuffer, isHdr10: isHdr10)
+            clientCore.recordDecodedFrameBytes(UInt(frameBytes), decodeMs: decodeMs, hostEncodeMs: hostEncodeMs)
+        }
+
+        core.onVideoFrame = { [weak self] _, data, _, hostEncodeMs, _, isHdr10 in
+            self?.decoder?.decodeAnnexB(data, isHdr10: isHdr10, hostEncodeMs: hostEncodeMs)
+        }
+
+        core.onAudioFrame = { [weak self] pcmData, _, _, format in
+            if format == 2 { // Lossless PCM16
+                self?.audioPlayer.enqueuePCM16(pcmData)
+            }
+        }
+
+        core.onCursorShape = { [weak self] visible, hasBitmap, w, h, hx, hy, bgra in
+            self?.metalView.applyRemoteCursor(
+                visible: visible,
+                hasBitmap: hasBitmap,
+                width: w,
+                height: h,
+                hotspotX: hx,
+                hotspotY: hy,
+                bgraData: bgra
+            )
+        }
+
+        core.onGamepadRumble = { [weak self] idx, large, small in
+            self?.gamepadManager.handleRumble(controllerIndex: idx, largeMotor: large, smallMotor: small)
+        }
+
+        core.onDisplayColorInfo = { [weak self] sdrWhiteNits, _, _ in
+            Task { @MainActor in
+                guard let self = self else { return }
+                if self.hostSdrWhiteNits != Int(sdrWhiteNits) {
+                    ClientLogger.shared.info("Host SDR white level synced: \(sdrWhiteNits) nits")
+                }
+                self.hostSdrWhiteNits = Int(sdrWhiteNits)
+                self.metalView.updateColorCalibration(
+                    sdrWhiteNits: Float(sdrWhiteNits),
+                    brightnessScale: Float(self.brightnessScale)
+                )
+            }
+        }
+
+        metalView.updateColorCalibration(
+            sdrWhiteNits: Float(hostSdrWhiteNits),
+            brightnessScale: Float(brightnessScale)
+        )
+
+        core.onDisconnected = { [weak self] reason in
+            Task { @MainActor in
+                self?.cleanupAfterDisconnect(message: reason)
+            }
+        }
+
+        do {
+            try core.connect(
+                toHost: hostAddress,
+                controlPort: 48990,
+                mediaPort: 48991,
+                config: buildConfigC()
+            )
+        } catch {
+            ClientLogger.shared.error("Connect failed: \(error.localizedDescription)")
+            statusMessage = error.localizedDescription
+            decoder?.invalidate()
+            decoder = nil
+            return
+        }
+
+        audioPlayer.start(sampleRate: 48000, channels: 2)
+        gamepadManager.attach(core: core, enabled: gamepadEnabled)
+        isConnected = true
+        serverGpuName = core.serverGpuName
+        let (w, h) = effectiveDimensions
+        ClientLogger.shared.info("Connected to host GPU='\(serverGpuName)' (\(w)x\(h)@\(targetFps)Hz \(Int(bitrateMbps))Mbps)")
+        statusMessage = l10n.statusConnected(
+            gpu: serverGpuName,
+            width: w,
+            height: h,
+            fps: targetFps,
+            bitrateMbps: Int(bitrateMbps)
+        )
+
+        statsTimer?.invalidate()
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self = self, self.isConnected else { return }
+                self.stats = self.core.statsSnapshot()
+            }
+        }
+    }
+
+    func applyLiveConfig() {
+        metalView.swapCommandToCtrl = swapCommandToCtrl
+        gamepadManager.setEnabled(gamepadEnabled)
+        if isConnected {
+            core.updateConfig(buildConfigC())
+        }
+    }
+
+    func disconnect() {
+        metalView.releaseAllPressedKeys()
+        core.disconnect()
+        cleanupAfterDisconnect(message: l10n.statusDisconnected)
+    }
+
+    private func cleanupAfterDisconnect(message: String) {
+        if isConnected {
+            ClientLogger.shared.info("Session ended: \(message)")
+        }
+        statsTimer?.invalidate()
+        statsTimer = nil
+        metalView.releaseAllPressedKeys()
+        metalView.resetCursorState()
+        audioPlayer.stop()
+        gamepadManager.detach()
+        decoder?.invalidate()
+        decoder = nil
+        isConnected = false
+        showStatsPopover = false
+        statusMessage = message
+    }
+}
