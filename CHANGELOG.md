@@ -4,6 +4,12 @@
 
 All notable changes to `nnStream` are documented in this file.
 
+## [0.2.1] - 2026-11-28
+
+### Fixed & Changed
+- Fixed false FPS relative-mouse lock and window-drag stutter on Windows (especially NVIDIA GPUs) by cross-checking DXGI cursor visibility with `GetCursorInfo()`.
+- Aligned the Windows installer filename with the `-x64` architecture suffix (`nnStream-Host-Setup-0.2.1-x64.exe`).
+
 ## [0.2.0] - 2026-11-28
 
 ### Added
