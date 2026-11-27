@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-0EA5E9?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+ Apple Silicon" />
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-3B82F6?style=flat-square" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/硬编支持-AMD%20%7C%20Intel%20%7C%20NVIDIA-8B5CF6?style=flat-square" alt="AMD / Intel / NVIDIA" />
-  <img src="https://img.shields.io/badge/版本-v0.2.0-D946EF?style=flat-square" alt="Release v0.2.0" />
+  <a href="https://github.com/nachr-x/nnstream/releases/latest"><img src="https://img.shields.io/badge/版本-v0.2.0-D946EF?style=flat-square" alt="Release v0.2.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/协议-GPL--3.0-10B981?style=flat-square" alt="License GPL-3.0" /></a>
 </p>
 
@@ -56,12 +56,12 @@
 ## 🚀 快速上手
 
 ### 1. 安装 Windows 服务端
-1. 从 Releases 下载 `nnStream-Host-Setup-<版本>.exe` 并以管理员身份运行。
+1. 从 [Releases](https://github.com/nachr-x/nnstream/releases/latest) 下载 `nnStream-Host-Setup-<版本>.exe` 并以管理员身份运行。
 2. 安装向导会自动完成程序安装、防火墙放行（`TCP 48990` / `UDP 48991`）、系统服务注册，并可勾选自动安装虚拟屏（ZakoVDD）与虚拟手柄（ViGEmBus）驱动。
 3. 安装完成后，右键右下角系统托盘图标可一键复制本机局域网 IP。
 
 ### 2. 安装 macOS 客户端
-1. 从 Releases 下载 `nnStream-<版本>-arm64.dmg`，将 `nnStream.app` 拖入「应用程序」。
+1. 从 [Releases](https://github.com/nachr-x/nnstream/releases/latest) 下载 `nnStream-<版本>-arm64.dmg`，将 `nnStream.app` 拖入「应用程序」。
 2. 打开 `nnStream`，输入 Windows 局域网 IP，按需选择分辨率、帧率与码率，点击 **连接并启动串流** 即可。
 
 > **首次打开提示**：当前安装包为未公证版本，如 macOS 提示无法验证开发者，请在「系统设置 → 隐私与安全性」点击「仍要打开」，或执行 `xattr -cr /Applications/nnStream.app`。首次连接时请允许「本地网络」权限。

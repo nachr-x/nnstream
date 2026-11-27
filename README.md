@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-0EA5E9?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+ Apple Silicon" />
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-3B82F6?style=flat-square" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Encoders-AMD%20%7C%20Intel%20%7C%20NVIDIA-8B5CF6?style=flat-square" alt="AMD / Intel / NVIDIA" />
-  <img src="https://img.shields.io/badge/Release-v0.2.0-D946EF?style=flat-square" alt="Release v0.2.0" />
+  <a href="https://github.com/nachr-x/nnstream/releases/latest"><img src="https://img.shields.io/badge/Release-v0.2.0-D946EF?style=flat-square" alt="Release v0.2.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-10B981?style=flat-square" alt="License GPL-3.0" /></a>
 </p>
 
@@ -56,12 +56,12 @@
 ## 🚀 Quick Start
 
 ### 1. Install Windows Host
-1. Download `nnStream-Host-Setup-<version>.exe` from Releases and run as Administrator.
+1. Download `nnStream-Host-Setup-<version>.exe` from [Releases](https://github.com/nachr-x/nnstream/releases/latest) and run as Administrator.
 2. The installer automatically sets up the host binary, Windows Firewall rules (`TCP 48990` / `UDP 48991`), the boot-time `nnStreamService`, and optional WHQL-signed virtual display (ZakoVDD) and virtual Xbox controller (ViGEmBus) drivers.
 3. Click the nnStream icon in the Windows system tray to copy your LAN IP.
 
 ### 2. Install macOS Client
-1. Download `nnStream-<version>-arm64.dmg` from Releases and drag `nnStream.app` into **Applications**.
+1. Download `nnStream-<version>-arm64.dmg` from [Releases](https://github.com/nachr-x/nnstream/releases/latest) and drag `nnStream.app` into **Applications**.
 2. Launch `nnStream`, enter your Windows LAN IP, pick your resolution / frame rate / bitrate, and click **Connect & Stream**.
 
 > **First Launch Note**: Releases are currently ad-hoc signed (not notarized). If macOS Gatekeeper blocks first launch, allow it in **System Settings → Privacy & Security → Open Anyway**, or run `xattr -cr /Applications/nnStream.app`. Allow **Local Network** access when prompted.
