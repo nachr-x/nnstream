@@ -813,6 +813,7 @@ struct ContentView: View {
                         Text(session.statusMessage)
                             .font(.callout)
                             .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
                     }
                 }
 
@@ -821,13 +822,17 @@ struct ContentView: View {
                         TextField(l10n.hostPlaceholder, text: $session.hostAddress)
                             .textFieldStyle(.roundedBorder)
                             .frame(maxWidth: .infinity)
+                            .disabled(session.isConnecting)
+                            .onSubmit {
+                                session.connect()
+                            }
 
-                        Button(l10n.connectButton) {
+                        Button(session.isConnecting ? l10n.connectingButton : l10n.connectButton) {
                             session.connect()
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
-                        .disabled(session.hostAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(session.isConnecting || session.hostAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)

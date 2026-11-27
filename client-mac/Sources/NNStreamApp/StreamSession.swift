@@ -1,6 +1,6 @@
 import Combine
 import Foundation
-import NNStreamCoreBridge
+@preconcurrency import NNStreamCoreBridge
 
 enum ResolutionPreset: String, CaseIterable, Identifiable {
     case xdr5K = "5K (5120×2880)"
@@ -145,6 +145,7 @@ final class StreamSession: ObservableObject {
 
     // Live runtime state
     @Published var isConnected: Bool = false
+    @Published var isConnecting: Bool = false
     @Published var relativeMouseActive: Bool = false
     @Published var showStatsPopover: Bool = false
     @Published var statusMessage: String = "未连接"
@@ -159,6 +160,7 @@ final class StreamSession: ObservableObject {
 
     private var decoder: VideoDecoder?
     private var statsTimer: Timer?
+    private var connectAttemptId: UInt64 = 0
 
     init() {
         loadPreferences()
@@ -300,6 +302,7 @@ final class StreamSession: ObservableObject {
     }
 
     func connect() {
+        guard !isConnecting && !isConnected else { return }
         let targetHost = hostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !targetHost.isEmpty else {
             statusMessage = l10n.statusEnterHostIp
@@ -308,10 +311,16 @@ final class StreamSession: ObservableObject {
         hostAddress = targetHost
         UserDefaults.standard.set(targetHost, forKey: PrefsKey.host)
         metalView.swapCommandToCtrl = swapCommandToCtrl
+        isConnecting = true
+        connectAttemptId &+= 1
+        let attemptId = connectAttemptId
         statusMessage = l10n.statusConnecting(targetHost)
         let (reqW, reqH) = effectiveDimensions
+        let reqFps = targetFps
+        let reqBitrate = Int(bitrateMbps)
+        let configC = buildConfigC()
         ClientLogger.shared.info(
-            "Connecting to \(targetHost):48990 (mode=\(reqW)x\(reqH)@\(targetFps)Hz bitrate=\(Int(bitrateMbps))Mbps fec=\(fecPercent)% hdr=\(hdrEnabled) vdd=\(useVirtualDisplay)/excl=\(exclusiveVirtualDisplay))"
+            "Connecting to \(targetHost):48990 (mode=\(reqW)x\(reqH)@\(reqFps)Hz bitrate=\(reqBitrate)Mbps fec=\(fecPercent)% hdr=\(hdrEnabled) vdd=\(useVirtualDisplay)/excl=\(exclusiveVirtualDisplay))"
         )
 
         let view = metalView
@@ -372,40 +381,62 @@ final class StreamSession: ObservableObject {
             }
         }
 
-        do {
-            try core.connect(
-                toHost: hostAddress,
-                controlPort: 48990,
-                mediaPort: 48991,
-                config: buildConfigC()
-            )
-        } catch {
-            ClientLogger.shared.error("Connect failed: \(error.localizedDescription)")
-            statusMessage = error.localizedDescription
-            decoder?.invalidate()
-            decoder = nil
-            return
-        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var connectError: Error?
+            do {
+                try clientCore.connect(
+                    toHost: targetHost,
+                    controlPort: 48990,
+                    mediaPort: 48991,
+                    config: configC
+                )
+            } catch {
+                connectError = error
+            }
 
-        audioPlayer.start(sampleRate: 48000, channels: 2)
-        gamepadManager.attach(core: core, enabled: gamepadEnabled)
-        isConnected = true
-        serverGpuName = core.serverGpuName
-        let (w, h) = effectiveDimensions
-        ClientLogger.shared.info("Connected to host GPU='\(serverGpuName)' (\(w)x\(h)@\(targetFps)Hz \(Int(bitrateMbps))Mbps)")
-        statusMessage = l10n.statusConnected(
-            gpu: serverGpuName,
-            width: w,
-            height: h,
-            fps: targetFps,
-            bitrateMbps: Int(bitrateMbps)
-        )
+            Task { @MainActor [weak self] in
+                guard let self = self else {
+                    if connectError == nil {
+                        clientCore.disconnect()
+                    }
+                    return
+                }
+                guard self.connectAttemptId == attemptId else {
+                    if connectError == nil {
+                        clientCore.disconnect()
+                    }
+                    return
+                }
 
-        statsTimer?.invalidate()
-        statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self = self, self.isConnected else { return }
-                self.stats = self.core.statsSnapshot()
+                self.isConnecting = false
+                if let error = connectError {
+                    ClientLogger.shared.error("Connect failed: \(error.localizedDescription)")
+                    self.statusMessage = error.localizedDescription
+                    self.decoder?.invalidate()
+                    self.decoder = nil
+                    return
+                }
+
+                self.audioPlayer.start(sampleRate: 48000, channels: 2)
+                self.gamepadManager.attach(core: self.core, enabled: self.gamepadEnabled)
+                self.isConnected = true
+                self.serverGpuName = self.core.serverGpuName
+                ClientLogger.shared.info("Connected to host GPU='\(self.serverGpuName)' (\(reqW)x\(reqH)@\(reqFps)Hz \(reqBitrate)Mbps)")
+                self.statusMessage = self.l10n.statusConnected(
+                    gpu: self.serverGpuName,
+                    width: reqW,
+                    height: reqH,
+                    fps: reqFps,
+                    bitrateMbps: reqBitrate
+                )
+
+                self.statsTimer?.invalidate()
+                self.statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self = self, self.isConnected else { return }
+                        self.stats = self.core.statsSnapshot()
+                    }
+                }
             }
         }
     }
@@ -419,6 +450,8 @@ final class StreamSession: ObservableObject {
     }
 
     func disconnect() {
+        connectAttemptId &+= 1
+        isConnecting = false
         metalView.releaseAllPressedKeys()
         core.disconnect()
         cleanupAfterDisconnect(message: l10n.statusDisconnected)

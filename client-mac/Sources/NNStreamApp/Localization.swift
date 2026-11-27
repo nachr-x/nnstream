@@ -86,6 +86,7 @@ struct L10n {
     var groupTarget: String { t("连接目标", "Connection Target") }
     var hostPlaceholder: String { t("Windows 局域网 IP (如 192.168.1.100)", "Windows LAN IP (e.g. 192.168.1.100)") }
     var connectButton: String { t("连接并启动串流", "Connect & Stream") }
+    var connectingButton: String { t("正在连接...", "Connecting...") }
 
     // Quality & performance group
     var groupQuality: String {

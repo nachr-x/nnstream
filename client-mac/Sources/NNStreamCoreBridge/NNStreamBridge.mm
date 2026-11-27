@@ -5,13 +5,16 @@
 #include "nnstream/video_packetizer.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <mutex>
@@ -30,7 +33,11 @@ bool SendAllFd(int fd, const void *buf, size_t len) {
     size_t sent = 0;
     while (sent < len) {
         ssize_t n = send(fd, p + sent, len - sent, 0);
-        if (n <= 0) return false;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
         sent += static_cast<size_t>(n);
     }
     return true;
@@ -41,10 +48,78 @@ bool RecvAllFd(int fd, void *buf, size_t len) {
     size_t got = 0;
     while (got < len) {
         ssize_t n = recv(fd, p + got, len - got, 0);
-        if (n <= 0) return false;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
         got += static_cast<size_t>(n);
     }
     return true;
+}
+
+bool ConnectTcpWithTimeout(int fd, const sockaddr_in &addr, int timeoutMs, int &outErrno) {
+    const int origFlags = fcntl(fd, F_GETFL, 0);
+    if (origFlags < 0) {
+        outErrno = errno;
+        return false;
+    }
+    if (fcntl(fd, F_SETFL, origFlags | O_NONBLOCK) < 0) {
+        outErrno = errno;
+        return false;
+    }
+
+    int rc = connect(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr));
+    if (rc == 0) {
+        fcntl(fd, F_SETFL, origFlags);
+        outErrno = 0;
+        return true;
+    }
+
+    if (errno != EINPROGRESS) {
+        outErrno = errno;
+        fcntl(fd, F_SETFL, origFlags);
+        return false;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (true) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            outErrno = ETIMEDOUT;
+            fcntl(fd, F_SETFL, origFlags);
+            return false;
+        }
+        const int remainMs = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+
+        pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        int prc = poll(&pfd, 1, remainMs > 0 ? remainMs : 1);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            outErrno = errno;
+            fcntl(fd, F_SETFL, origFlags);
+            return false;
+        }
+        if (prc == 0) {
+            outErrno = ETIMEDOUT;
+            fcntl(fd, F_SETFL, origFlags);
+            return false;
+        }
+
+        int soErr = 0;
+        socklen_t soLen = sizeof(soErr);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) < 0) {
+            outErrno = errno;
+            fcntl(fd, F_SETFL, origFlags);
+            return false;
+        }
+        fcntl(fd, F_SETFL, origFlags);
+        outErrno = soErr;
+        return soErr == 0;
+    }
 }
 
 nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
@@ -224,24 +299,25 @@ static NSString *LocText(NSString *zh, NSString *en) {
     setsockopt(_tcpFd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     setsockopt(_tcpFd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 
-    timeval tv{};
-    tv.tv_sec = 4;
-    setsockopt(_tcpFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(_tcpFd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    if (connect(_tcpFd, reinterpret_cast<sockaddr *>(&tcpAddr), sizeof(tcpAddr)) != 0) {
-        const int errCode = errno;
+    int connectErr = 0;
+    if (!ConnectTcpWithTimeout(_tcpFd, tcpAddr, 4000, connectErr)) {
         close(_tcpFd);
         _tcpFd = -1;
         if (outError) {
-            NSString *hint = (errCode == EHOSTUNREACH || errCode == EPERM)
-                ? LocText(@"（macOS 拦截了局域网访问：请在 系统设置 → 隐私与安全性 → 本地网络 中允许 nnStream）",
-                          @"(Blocked by macOS Local Network privacy: allow nnStream in System Settings → Privacy & Security → Local Network)")
-                : LocText(@"（请确认 Windows 宿主已启动且端口已放行）",
-                          @"(Make sure nnStream Host is running on Windows and TCP 48990 is allowed through the firewall)");
+            NSString *hint = nil;
+            if (connectErr == EHOSTUNREACH || connectErr == EPERM) {
+                hint = LocText(@"（macOS 拦截了局域网访问：请在 系统设置 → 隐私与安全性 → 本地网络 中允许 nnStream）",
+                               @"(Blocked by macOS Local Network privacy: allow nnStream in System Settings → Privacy & Security → Local Network)");
+            } else if (connectErr == ETIMEDOUT) {
+                hint = LocText(@"（连接超时：请确认 IP 正确、Windows 宿主已启动且网络可达）",
+                               @"(Connection timed out: verify the IP, that nnStream Host is running, and that the host is reachable)");
+            } else {
+                hint = LocText(@"（请确认 Windows 宿主已启动且端口已放行）",
+                               @"(Make sure nnStream Host is running on Windows and TCP 48990 is allowed through the firewall)");
+            }
             NSString *fmt = LocText(@"连接 %@:%u 失败 [%d: %s] %@", @"Failed to connect to %@:%u [%d: %s] %@");
             NSString *msg = [NSString stringWithFormat:fmt,
-                             host, controlPort, errCode, strerror(errCode), hint];
+                             host, controlPort, connectErr, strerror(connectErr), hint];
             *outError = [NSError errorWithDomain:@"nnStream"
                                             code:4
                                         userInfo:@{NSLocalizedDescriptionKey: msg}];
@@ -249,9 +325,12 @@ static NSString *LocText(NSString *zh, NSString *en) {
         return NO;
     }
 
-    // Clear receive timeout after connect so control loop blocks cleanly.
-    tv.tv_sec = 0;
+    // Keep 4s receive/send timeouts active throughout the ClientHello -> ServerHello handshake
+    // so unreachable hosts behind a VPN/TUN proxy never hang forever.
+    timeval tv{};
+    tv.tv_sec = 4;
     setsockopt(_tcpFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(_tcpFd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     // 2. Open local UDP socket with 8MB receive buffer for 200Mbps 4K bursts.
     _udpFd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -277,31 +356,59 @@ static NSString *LocText(NSString *zh, NSString *en) {
     _serverUdpAddr = tcpAddr;
     _serverUdpAddr.sin_port = htons(mediaPort);
 
-    // 3. Handshake: ClientHello -> ServerHello.
+    // 3. Handshake: ClientHello -> ServerHello (guarded by 4s socket timeout).
     nn::proto::ClientHello hello{};
     hello.protocol_version = nn::proto::kProtocolVersion;
     hello.client_udp_port = localUdpPort;
     std::snprintf(hello.client_name, sizeof(hello.client_name), "nnStream-macOS");
     if (![self sendControlType:nn::proto::ControlMsgType::ClientHello payload:&hello length:sizeof(hello)]) {
+        const int sendErr = errno;
         [self disconnect];
+        if (outError) {
+            NSString *fmt = LocText(@"发送握手请求失败 [%d: %s]", @"Failed to send handshake request [%d: %s]");
+            *outError = [NSError errorWithDomain:@"nnStream"
+                                            code:5
+                                        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:fmt, sendErr, strerror(sendErr)]}];
+        }
         return NO;
     }
 
     nn::proto::ControlHeader respHdr{};
     nn::proto::ServerHello srvHello{};
-    if (!RecvAllFd(_tcpFd, &respHdr, sizeof(respHdr)) ||
-        respHdr.magic != nn::proto::kMagic ||
-        respHdr.msg_type != static_cast<uint16_t>(nn::proto::ControlMsgType::ServerHello) ||
-        respHdr.payload_len != sizeof(srvHello) ||
-        !RecvAllFd(_tcpFd, &srvHello, sizeof(srvHello))) {
+    errno = 0;
+    const bool gotHdr = RecvAllFd(_tcpFd, &respHdr, sizeof(respHdr));
+    const int hdrErr = errno;
+    const bool validHdr = gotHdr &&
+                          respHdr.magic == nn::proto::kMagic &&
+                          respHdr.msg_type == static_cast<uint16_t>(nn::proto::ControlMsgType::ServerHello) &&
+                          respHdr.payload_len == sizeof(srvHello);
+    errno = 0;
+    const bool gotBody = validHdr && RecvAllFd(_tcpFd, &srvHello, sizeof(srvHello));
+    const int bodyErr = errno;
+    if (!gotBody) {
+        const int recvErr = !gotHdr ? hdrErr : (!validHdr ? 0 : bodyErr);
         [self disconnect];
         if (outError) {
+            NSString *msg = nil;
+            if (recvErr == EAGAIN || recvErr == EWOULDBLOCK || recvErr == ETIMEDOUT) {
+                msg = LocText(@"握手超时：目标主机无响应（请确认 Windows 宿主已启动，或检查代理/VPN 未劫持该 IP）",
+                              @"Handshake timed out: host did not respond (verify nnStream Host is running and not intercepted by a VPN/TUN proxy)");
+            } else if (gotHdr && !validHdr) {
+                msg = LocText(@"握手失败：服务端协议版本不匹配", @"Handshake failed: host protocol version mismatch");
+            } else {
+                msg = LocText(@"握手失败：目标主机已关闭连接（请确认该 IP 运行着 nnStream 服务端）",
+                              @"Handshake failed: host closed connection (verify nnStream Host is running at this IP)");
+            }
             *outError = [NSError errorWithDomain:@"nnStream"
                                             code:5
-                                        userInfo:@{NSLocalizedDescriptionKey: LocText(@"握手失败：服务端协议版本不匹配", @"Handshake failed: host protocol version mismatch")}];
+                                        userInfo:@{NSLocalizedDescriptionKey: msg}];
         }
         return NO;
     }
+
+    // Clear receive timeout only after handshake succeeds so the background control loop blocks cleanly.
+    tv.tv_sec = 0;
+    setsockopt(_tcpFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     _serverUdpAddr.sin_port = htons(srvHello.server_udp_port);
     _serverGpuName = [NSString stringWithUTF8String:srvHello.gpu_name] ?: @"Hardware GPU";
