@@ -105,7 +105,7 @@ PY
 )"
     ssh "$WIN_HOST" "powershell -NoProfile -EncodedCommand $PS_B64"
 
-    WIN_EXE="nnStream-Host-Setup-${APP_VERSION}.exe"
+    WIN_EXE="nnStream-Host-Setup-${APP_VERSION}-x64.exe"
     scp "${WIN_HOST}:C:/nnStream/dist/${WIN_EXE}" "$DIST_DIR/${WIN_EXE}"
     ARTIFACTS+=("$WIN_EXE")
 fi

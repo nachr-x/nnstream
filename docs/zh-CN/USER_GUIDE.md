@@ -5,7 +5,7 @@
 ## 1. Windows 服务端安装与管理
 
 ### 安装
-直接运行 `nnStream-Host-Setup-<版本>.exe`：
+直接运行 `nnStream-Host-Setup-<版本>-x64.exe`：
 - **核心组件（必选）**：安装 `nnstream-host.exe` 至 `C:\Program Files\nnStream\`，自动放行入站防火墙（`TCP 48990` / `UDP 48991`），注册开机自启服务 `nnStreamService` 与系统托盘。
 - **虚拟屏驱动（推荐）**：内置 WHQL 签名的 ZakoVDD，适合无头主机或希望串流与本地显示器独立分辨率/HDR 的用户。
 - **虚拟手柄驱动（按需）**：内置 WHQL 签名的 ViGEmBus，启用 Mac 端手柄透传时勾选。

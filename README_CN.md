@@ -56,7 +56,7 @@
 ## 🚀 快速上手
 
 ### 1. 安装 Windows 服务端
-1. 从 [Releases](https://github.com/nachr-x/nnstream/releases/latest) 下载 `nnStream-Host-Setup-<版本>.exe` 并以管理员身份运行。
+1. 从 [Releases](https://github.com/nachr-x/nnstream/releases/latest) 下载 `nnStream-Host-Setup-<版本>-x64.exe` 并以管理员身份运行。
 2. 安装向导会自动完成程序安装、防火墙放行（`TCP 48990` / `UDP 48991`）、系统服务注册，并可勾选自动安装虚拟屏（ZakoVDD）与虚拟手柄（ViGEmBus）驱动。
 3. 安装完成后，右键右下角系统托盘图标可一键复制本机局域网 IP。
 

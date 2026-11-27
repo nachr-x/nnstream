@@ -5,7 +5,7 @@
 ## 1. Windows Host Installation & Tray Controls
 
 ### Installation
-Run `nnStream-Host-Setup-<version>.exe` as Administrator:
+Run `nnStream-Host-Setup-<version>-x64.exe` as Administrator:
 - **Core (Required)**: Installs `nnstream-host.exe` to `C:\Program Files\nnStream\`, opens inbound Windows Firewall rules (`TCP 48990` / `UDP 48991`), and registers the auto-start `nnStreamService` and system tray app.
 - **Virtual Display Driver (Recommended)**: Installs WHQL-signed **ZakoVDD** — ideal for headless PCs or running an independent 4K/5K 120Hz HDR display separate from your physical monitor.
 - **Virtual Gamepad Driver (Optional)**: Installs WHQL-signed **ViGEmBus** for virtual Xbox 360 controller passthrough.

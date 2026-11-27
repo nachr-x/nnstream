@@ -58,7 +58,7 @@ cmake --build host-win\build
 ```powershell
 .\packaging\windows\build-win-installer.ps1 -AppVersion 0.2.0
 ```
-产物位于 `dist\nnStream-Host-Setup-0.2.0.exe`。
+产物位于 `dist\nnStream-Host-Setup-0.2.0-x64.exe`。
 
 ### 3.4 手动注册/管理 Windows 服务（免安装器调试）
 ```powershell

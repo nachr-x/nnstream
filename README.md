@@ -56,7 +56,7 @@
 ## 🚀 Quick Start
 
 ### 1. Install Windows Host
-1. Download `nnStream-Host-Setup-<version>.exe` from [Releases](https://github.com/nachr-x/nnstream/releases/latest) and run as Administrator.
+1. Download `nnStream-Host-Setup-<version>-x64.exe` from [Releases](https://github.com/nachr-x/nnstream/releases/latest) and run as Administrator.
 2. The installer automatically sets up the host binary, Windows Firewall rules (`TCP 48990` / `UDP 48991`), the boot-time `nnStreamService`, and optional WHQL-signed virtual display (ZakoVDD) and virtual Xbox controller (ViGEmBus) drivers.
 3. Click the nnStream icon in the Windows system tray to copy your LAN IP.
 

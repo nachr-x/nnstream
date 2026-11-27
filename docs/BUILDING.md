@@ -58,7 +58,7 @@ cmake --build host-win\build
 ```powershell
 .\packaging\windows\build-win-installer.ps1 -AppVersion 0.2.0
 ```
-Output: `dist\nnStream-Host-Setup-0.2.0.exe`.
+Output: `dist\nnStream-Host-Setup-0.2.0-x64.exe`.
 
 ### 3.4 Manual Service Commands (Without Installer)
 ```powershell

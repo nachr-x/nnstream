@@ -60,6 +60,6 @@ if ($LASTEXITCODE -ne 0) {
     throw "ISCC failed with exit code $LASTEXITCODE"
 }
 
-$outExe = Join-Path $OutputDir "nnStream-Host-Setup-$AppVersion.exe"
+$outExe = Join-Path $OutputDir "nnStream-Host-Setup-$AppVersion-x64.exe"
 $info = Get-Item $outExe
 Write-Host ("SUCCESS: Built {0} ({1:N2} MB)" -f $info.FullName, ($info.Length / 1MB))
