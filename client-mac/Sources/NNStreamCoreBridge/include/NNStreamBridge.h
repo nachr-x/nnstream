@@ -11,7 +11,7 @@ typedef struct {
     uint32_t bitrateKbps;
     bool hdrEnabled;
     bool useVirtualDisplay;
-    bool exclusiveVirtualDisplay;
+    bool keepVirtualDisplayOnDisconnect;
     bool localCursorEnabled;
     bool audioEnabled;
     bool gamepadEnabled;
@@ -86,6 +86,10 @@ typedef void (^NNDisconnectHandler)(NSString *reason);
 - (void)updateConfig:(NNStreamConfigC)config;
 - (void)requestIdr;
 - (void)disconnect;
+- (void)disconnectWithForceRestoreDisplay:(BOOL)forceRestoreDisplay;
++ (BOOL)sendForceRestoreDisplayToHost:(NSString *)host
+                          controlPort:(uint16_t)controlPort
+                            timeoutMs:(int)timeoutMs;
 
 // High-priority UDP input senders (non-blocking)
 - (void)sendMouseAbsX:(uint16_t)normX y:(uint16_t)normY;

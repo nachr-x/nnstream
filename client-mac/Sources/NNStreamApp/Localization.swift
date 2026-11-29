@@ -119,12 +119,12 @@ struct L10n {
           "Enable 10-bit HDR (HEVC Main10 + Metal EDR)")
     }
     var toggleVirtualDisplay: String {
-        t("连接时自动启用虚拟屏",
-          "Enable virtual display on connect")
+        t("连接时自动启用虚拟显示器（独占为主屏）",
+          "Enable virtual display on connect (exclusive primary)")
     }
-    var toggleExclusiveVirtualDisplay: String {
-        t("虚拟屏独占为主显示器（自动禁用 HDMI 欺骗器并迁移所有窗口）",
-          "Exclusive virtual primary display (disables dummy plug & moves windows)")
+    var toggleKeepVirtualDisplayOnDisconnect: String {
+        t("断开后保留虚拟显示器 5 分钟（快速重连）",
+          "Keep virtual display for 5 min after disconnect")
     }
     var toggleLocalCursor: String {
         t("桌面本地零延迟硬件光标渲染（隐藏视频流光标）",
@@ -162,18 +162,34 @@ struct L10n {
     var popoverRequestIdr: String { t("刷新 IDR", "Force IDR") }
 
     // Close / Quit confirmation dialogs
-    var alertDisconnectTitle: String { t("确定要断开当前串流吗？", "Disconnect Current Stream?") }
-    var alertDisconnectMessage: String {
-        t("断开后将返回 nnStream 主界面，不会关闭软件。",
-          "You will return to the nnStream home screen without quitting the app.")
+    var alertDisconnectTitle: String { t("断开当前串流？", "Disconnect Stream?") }
+    var alertDisconnectRestoreMessage: String {
+        t("返回主界面，并恢复原显示器。",
+          "Returns home and restores the original display.")
     }
-    var alertDisconnectConfirm: String { t("断开串流", "Disconnect") }
+    var alertDisconnectKeepVddMessage: String {
+        t("返回主界面，虚拟显示器保留 5 分钟。",
+          "Returns home. Virtual display stays active for 5 min.")
+    }
+    var alertDisconnectPlainMessage: String {
+        t("返回主界面。",
+          "Returns to the home screen.")
+    }
+    var alertDisconnectConfirm: String { t("断开", "Disconnect") }
 
-    var alertQuitTitle: String { t("确定要退出 nnStream 吗？", "Quit nnStream?") }
-    var alertQuitMessage: String {
-        t("当前远程串流已断开。如需继续使用，请点击「取消」留在主界面。",
-          "Your remote stream has been disconnected. Click Cancel to stay on the home screen.")
+    var alertQuitTitle: String { t("退出 nnStream？", "Quit nnStream?") }
+    var alertQuitStreamingWithVddMessage: String {
+        t("将断开串流并关闭虚拟显示器。",
+          "Disconnects and disables the virtual display.")
     }
-    var alertQuitConfirm: String { t("退出 nnStream", "Quit nnStream") }
+    var alertQuitStreamingMessage: String {
+        t("将断开当前串流。",
+          "Disconnects the active stream.")
+    }
+    var alertQuitWarmVddMessage: String {
+        t("将同时关闭虚拟显示器。",
+          "Also disables the virtual display.")
+    }
+    var alertQuitConfirm: String { t("退出", "Quit") }
     var alertCancel: String { t("取消", "Cancel") }
 }

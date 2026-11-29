@@ -248,8 +248,9 @@ void NetServer::HandleTcpClient(SOCKET client_sock, const sockaddr_in& client_ad
                 break;
             }
             case nn::proto::ControlMsgType::StopStream: {
+                const bool force_restore = (hdr.flags & nn::proto::kControlFlagForceRestoreDisplay) != 0;
                 if (callbacks_.on_stop_stream) {
-                    callbacks_.on_stop_stream();
+                    callbacks_.on_stop_stream(force_restore);
                 }
                 break;
             }
@@ -280,7 +281,7 @@ void NetServer::HandleTcpClient(SOCKET client_sock, const sockaddr_in& client_ad
         client_ip_.clear();
     }
     if (callbacks_.on_stop_stream) {
-        callbacks_.on_stop_stream();
+        callbacks_.on_stop_stream(false);
     }
     {
         std::lock_guard<std::mutex> lock(tcp_send_mutex_);

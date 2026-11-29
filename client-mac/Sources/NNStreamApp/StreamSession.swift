@@ -69,7 +69,7 @@ private enum PrefsKey {
     static let hdrEnabled = "nn.hdrEnabled"
     static let brightnessScale = "nn.brightnessScale"
     static let useVirtualDisplay = "nn.useVirtualDisplay"
-    static let exclusiveVirtualDisplay = "nn.exclusiveVirtualDisplay"
+    static let keepVirtualDisplayOnDisconnect = "nn.keepVirtualDisplayOnDisconnect"
     static let localCursorEnabled = "nn.localCursorEnabled"
     static let gamepadEnabled = "nn.gamepadEnabled"
     static let swapCommandToCtrl = "nn.swapCommandToCtrl"
@@ -127,8 +127,8 @@ final class StreamSession: ObservableObject {
     @Published var useVirtualDisplay: Bool = true {
         didSet { savePref(useVirtualDisplay, forKey: PrefsKey.useVirtualDisplay) }
     }
-    @Published var exclusiveVirtualDisplay: Bool = true {
-        didSet { savePref(exclusiveVirtualDisplay, forKey: PrefsKey.exclusiveVirtualDisplay) }
+    @Published var keepVirtualDisplayOnDisconnect: Bool = false {
+        didSet { savePref(keepVirtualDisplayOnDisconnect, forKey: PrefsKey.keepVirtualDisplayOnDisconnect) }
     }
     @Published var localCursorEnabled: Bool = true {
         didSet { savePref(localCursorEnabled, forKey: PrefsKey.localCursorEnabled) }
@@ -161,6 +161,26 @@ final class StreamSession: ObservableObject {
     private var decoder: VideoDecoder?
     private var statsTimer: Timer?
     private var connectAttemptId: UInt64 = 0
+    private var activeSessionHost: String?
+    private var activeSessionUsedVirtualDisplay = false
+    private var activeSessionKeepVddOnDisconnect = false
+    private var warmStandbyHost: String?
+    private var warmStandbyExpiresAt: Date?
+
+    var activeStreamUsesVirtualDisplay: Bool {
+        isConnected && activeSessionUsedVirtualDisplay
+    }
+
+    var activeStreamKeepsVirtualDisplayOnDisconnect: Bool {
+        isConnected && activeSessionUsedVirtualDisplay && activeSessionKeepVddOnDisconnect
+    }
+
+    var hasPendingWarmVirtualDisplay: Bool {
+        guard let host = warmStandbyHost, !host.isEmpty, let expiresAt = warmStandbyExpiresAt else {
+            return false
+        }
+        return Date() < expiresAt
+    }
 
     init() {
         loadPreferences()
@@ -236,8 +256,8 @@ final class StreamSession: ObservableObject {
         if defaults.object(forKey: PrefsKey.useVirtualDisplay) != nil {
             useVirtualDisplay = defaults.bool(forKey: PrefsKey.useVirtualDisplay)
         }
-        if defaults.object(forKey: PrefsKey.exclusiveVirtualDisplay) != nil {
-            exclusiveVirtualDisplay = defaults.bool(forKey: PrefsKey.exclusiveVirtualDisplay)
+        if defaults.object(forKey: PrefsKey.keepVirtualDisplayOnDisconnect) != nil {
+            keepVirtualDisplayOnDisconnect = defaults.bool(forKey: PrefsKey.keepVirtualDisplayOnDisconnect)
         }
         if defaults.object(forKey: PrefsKey.localCursorEnabled) != nil {
             localCursorEnabled = defaults.bool(forKey: PrefsKey.localCursorEnabled)
@@ -294,7 +314,7 @@ final class StreamSession: ObservableObject {
             bitrateKbps: UInt32(bitrateMbps * 1000.0),
             hdrEnabled: hdrEnabled,
             useVirtualDisplay: useVirtualDisplay,
-            exclusiveVirtualDisplay: exclusiveVirtualDisplay,
+            keepVirtualDisplayOnDisconnect: keepVirtualDisplayOnDisconnect,
             localCursorEnabled: localCursorEnabled,
             audioEnabled: true,
             gamepadEnabled: gamepadEnabled
@@ -311,6 +331,8 @@ final class StreamSession: ObservableObject {
         hostAddress = targetHost
         UserDefaults.standard.set(targetHost, forKey: PrefsKey.host)
         metalView.swapCommandToCtrl = swapCommandToCtrl
+        warmStandbyHost = nil
+        warmStandbyExpiresAt = nil
         isConnecting = true
         connectAttemptId &+= 1
         let attemptId = connectAttemptId
@@ -320,7 +342,7 @@ final class StreamSession: ObservableObject {
         let reqBitrate = Int(bitrateMbps)
         let configC = buildConfigC()
         ClientLogger.shared.info(
-            "Connecting to \(targetHost):48990 (mode=\(reqW)x\(reqH)@\(reqFps)Hz bitrate=\(reqBitrate)Mbps fec=\(fecPercent)% hdr=\(hdrEnabled) vdd=\(useVirtualDisplay)/excl=\(exclusiveVirtualDisplay))"
+            "Connecting to \(targetHost):48990 (mode=\(reqW)x\(reqH)@\(reqFps)Hz bitrate=\(reqBitrate)Mbps fec=\(fecPercent)% hdr=\(hdrEnabled) vdd=\(useVirtualDisplay)/keep=\(keepVirtualDisplayOnDisconnect))"
         )
 
         let view = metalView
@@ -419,6 +441,11 @@ final class StreamSession: ObservableObject {
 
                 self.audioPlayer.start(sampleRate: 48000, channels: 2)
                 self.gamepadManager.attach(core: self.core, enabled: self.gamepadEnabled)
+                self.activeSessionHost = targetHost
+                self.activeSessionUsedVirtualDisplay =
+                    configC.useVirtualDisplay && self.core.serverCapabilities.hasVirtualDisplayDriver
+                self.activeSessionKeepVddOnDisconnect =
+                    configC.useVirtualDisplay && configC.keepVirtualDisplayOnDisconnect
                 self.isConnected = true
                 self.serverGpuName = self.core.serverGpuName
                 ClientLogger.shared.info("Connected to host GPU='\(self.serverGpuName)' (\(reqW)x\(reqH)@\(reqFps)Hz \(reqBitrate)Mbps)")
@@ -445,22 +472,57 @@ final class StreamSession: ObservableObject {
         metalView.swapCommandToCtrl = swapCommandToCtrl
         gamepadManager.setEnabled(gamepadEnabled)
         if isConnected {
+            activeSessionKeepVddOnDisconnect = useVirtualDisplay && keepVirtualDisplayOnDisconnect
             core.updateConfig(buildConfigC())
         }
     }
 
-    func disconnect() {
+    func disconnect(forceRestoreDisplay: Bool = false) {
         connectAttemptId &+= 1
         isConnecting = false
         metalView.releaseAllPressedKeys()
-        core.disconnect()
-        cleanupAfterDisconnect(message: l10n.statusDisconnected)
+        core.disconnect(withForceRestoreDisplay: forceRestoreDisplay)
+        cleanupAfterDisconnect(message: l10n.statusDisconnected, forceRestoreDisplay: forceRestoreDisplay)
     }
 
-    private func cleanupAfterDisconnect(message: String) {
-        if isConnected {
+    func forceRestoreWarmVirtualDisplayIfNeeded(completion: @escaping @MainActor () -> Void) {
+        guard hasPendingWarmVirtualDisplay, let host = warmStandbyHost else {
+            warmStandbyHost = nil
+            warmStandbyExpiresAt = nil
+            completion()
+            return
+        }
+        warmStandbyHost = nil
+        warmStandbyExpiresAt = nil
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ok = NNStreamClientCore.sendForceRestoreDisplay(toHost: host, controlPort: 48990, timeoutMs: 1000)
+            ClientLogger.shared.info("Sent immediate virtual display restore on quit to \(host): \(ok ? "ok" : "failed")")
+            Task { @MainActor in
+                completion()
+            }
+        }
+    }
+
+    private func cleanupAfterDisconnect(message: String, forceRestoreDisplay: Bool = false) {
+        let wasConnected = isConnected
+        if wasConnected {
             ClientLogger.shared.info("Session ended: \(message)")
         }
+        if forceRestoreDisplay {
+            warmStandbyHost = nil
+            warmStandbyExpiresAt = nil
+        } else if wasConnected && activeSessionUsedVirtualDisplay && activeSessionKeepVddOnDisconnect {
+            warmStandbyHost = activeSessionHost
+            warmStandbyExpiresAt = Date().addingTimeInterval(5 * 60)
+        } else if wasConnected {
+            warmStandbyHost = nil
+            warmStandbyExpiresAt = nil
+        }
+        activeSessionHost = nil
+        activeSessionUsedVirtualDisplay = false
+        activeSessionKeepVddOnDisconnect = false
+
         statsTimer?.invalidate()
         statsTimer = nil
         metalView.releaseAllPressedKeys()

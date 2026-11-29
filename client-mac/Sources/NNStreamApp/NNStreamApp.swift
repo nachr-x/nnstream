@@ -8,11 +8,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     weak var session: StreamSession?
     private weak var mainWindow: NSWindow?
     private var windowObservers: [NSObjectProtocol] = []
-    private var pendingQuitFullScreenObserver: NSObjectProtocol?
-    private var pendingQuitFullScreenDone = false
     private var isShowingCloseAlert = false
     private var isShowingQuitAlert = false
     private var isExitingFullScreen = false
+    private var isTerminatingApp = false
     private var justDismissedCloseSheet = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -44,7 +43,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let session = session, session.isConnected else {
+        guard let session = session,
+              session.isConnected || session.hasPendingWarmVirtualDisplay else {
             return .terminateNow
         }
         guard !isShowingQuitAlert else {
@@ -60,26 +60,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             isShowingCloseAlert = false
         }
 
-        // Scheme A: Disconnect immediately and return to the nnStream home screen, then ask to confirm quit.
-        ClientLogger.shared.info("Quit requested while streaming: disconnecting first and prompting on home screen")
-        session.disconnect()
+        // Release local grabs before showing confirmation while keeping the active stream running.
+        if session.isConnected {
+            session.showStatsPopover = false
+            session.metalView.releaseAllPressedKeys()
+            session.metalView.setRelativeMouseMode(false)
+        }
 
         let win = resolveMainWindow()
-        if let win = win, win.styleMask.contains(.fullScreen) {
-            presentQuitAlertAfterExitingFullScreen(window: win, l10n: l10n)
-        } else {
-            DispatchQueue.main.async { [weak self] in
-                self?.presentQuitConfirmationAlert(window: win, l10n: l10n)
-            }
+        DispatchQueue.main.async { [weak self] in
+            self?.presentQuitConfirmationAlert(window: win, l10n: l10n)
         }
         return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         if let session = session, session.isConnected {
-            session.disconnect()
+            session.disconnect(forceRestoreDisplay: true)
         }
-        clearPendingQuitFullScreenObserver()
         removeWindowObservers()
     }
 
@@ -388,9 +386,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        // Home screen (disconnected): close directly without extra confirmation.
+        // Home screen (disconnected): close directly unless a warm virtual display needs teardown confirmation.
         guard session.isConnected else {
-            resolveMainWindow()?.close()
+            if session.hasPendingWarmVirtualDisplay {
+                NSApp.terminate(nil)
+            } else {
+                resolveMainWindow()?.close()
+            }
             return
         }
 
@@ -405,7 +407,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = l10n.alertDisconnectTitle
-        alert.informativeText = l10n.alertDisconnectMessage
+        if session.activeStreamKeepsVirtualDisplayOnDisconnect {
+            alert.informativeText = l10n.alertDisconnectKeepVddMessage
+        } else if session.activeStreamUsesVirtualDisplay {
+            alert.informativeText = l10n.alertDisconnectRestoreMessage
+        } else {
+            alert.informativeText = l10n.alertDisconnectPlainMessage
+        }
         alert.addButton(withTitle: l10n.alertDisconnectConfirm)
         let cancelBtn = alert.addButton(withTitle: l10n.alertCancel)
         cancelBtn.keyEquivalent = "\u{1b}"
@@ -436,8 +444,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Automatically exits macOS native full screen when returning from an active stream
     /// back to the home screen so the setup panel is shown in its normal window frame.
     func exitFullScreenIfNeeded() {
-        // Quit flow already owns exiting full screen and presenting the quit confirmation alert.
-        guard !isShowingQuitAlert else {
+        // Quit flow already owns exiting full screen and termination cleanup.
+        guard !isShowingQuitAlert && !isTerminatingApp else {
             justDismissedCloseSheet = false
             return
         }
@@ -466,7 +474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func performExitFullScreenWhenReady(window win: NSWindow, remainingAttempts: Int) {
-        guard !isShowingQuitAlert else { return }
+        guard !isShowingQuitAlert && !isTerminatingApp else { return }
         guard session?.isConnected != true else { return }
         guard win.styleMask.contains(.fullScreen), !isExitingFullScreen else { return }
 
@@ -488,46 +496,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func clearPendingQuitFullScreenObserver() {
-        if let obs = pendingQuitFullScreenObserver {
-            NotificationCenter.default.removeObserver(obs)
-            pendingQuitFullScreenObserver = nil
-        }
-    }
-
-    private func presentQuitAlertAfterExitingFullScreen(window: NSWindow, l10n: L10n) {
-        clearPendingQuitFullScreenObserver()
-        pendingQuitFullScreenDone = false
-
-        pendingQuitFullScreenObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.didExitFullScreenNotification,
-            object: window,
-            queue: .main
-        ) { [weak self, weak window] _ in
-            Task { @MainActor in
-                self?.finishPendingQuitFullScreen(window: window, l10n: l10n)
-            }
-        }
-
-        if !isExitingFullScreen {
-            isExitingFullScreen = true
-            window.toggleFullScreen(nil)
-        }
-
-        // Fallback in case the full-screen exit notification is delayed or skipped.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self, weak window] in
-            self?.finishPendingQuitFullScreen(window: window, l10n: l10n)
-        }
-    }
-
-    private func finishPendingQuitFullScreen(window: NSWindow?, l10n: L10n) {
-        guard !pendingQuitFullScreenDone else { return }
-        pendingQuitFullScreenDone = true
-        isExitingFullScreen = false
-        clearPendingQuitFullScreenObserver()
-        presentQuitConfirmationAlert(window: window, l10n: l10n)
-    }
-
     private func presentQuitConfirmationAlert(window: NSWindow?, l10n: L10n) {
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
@@ -535,16 +503,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = l10n.alertQuitTitle
-        alert.informativeText = l10n.alertQuitMessage
+        if session?.isConnected == true && session?.activeStreamUsesVirtualDisplay == true {
+            alert.informativeText = l10n.alertQuitStreamingWithVddMessage
+        } else if session?.isConnected == true {
+            alert.informativeText = l10n.alertQuitStreamingMessage
+        } else {
+            alert.informativeText = l10n.alertQuitWarmVddMessage
+        }
         alert.addButton(withTitle: l10n.alertQuitConfirm)
         let cancelBtn = alert.addButton(withTitle: l10n.alertCancel)
         cancelBtn.keyEquivalent = "\u{1b}"
 
         let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
-            self?.isShowingQuitAlert = false
+            guard let self = self else {
+                NSApp.reply(toApplicationShouldTerminate: response == .alertFirstButtonReturn)
+                return
+            }
             let shouldQuit = (response == .alertFirstButtonReturn)
-            ClientLogger.shared.info("Quit confirmation result: \(shouldQuit ? "quit" : "stay on home screen")")
-            NSApp.reply(toApplicationShouldTerminate: shouldQuit)
+            if shouldQuit {
+                self.isTerminatingApp = true
+                ClientLogger.shared.info("User confirmed quit: tearing down stream and forcing immediate virtual display restore")
+                if let session = self.session, session.isConnected {
+                    session.disconnect(forceRestoreDisplay: true)
+                    self.isShowingQuitAlert = false
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                } else if let session = self.session, session.hasPendingWarmVirtualDisplay {
+                    session.forceRestoreWarmVirtualDisplayIfNeeded {
+                        self.isShowingQuitAlert = false
+                        NSApp.reply(toApplicationShouldTerminate: true)
+                    }
+                } else {
+                    self.isShowingQuitAlert = false
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                }
+            } else {
+                self.isShowingQuitAlert = false
+                ClientLogger.shared.info("Quit cancelled by user")
+                if let session = self.session, session.isConnected {
+                    DispatchQueue.main.async {
+                        session.metalView.window?.makeFirstResponder(session.metalView)
+                        session.metalView.restoreRelativeMouseIfNeeded()
+                    }
+                }
+                NSApp.reply(toApplicationShouldTerminate: false)
+            }
         }
 
         if let win = window, win.isVisible {
@@ -943,7 +945,7 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Toggle(l10n.toggleHdr, isOn: $session.hdrEnabled)
                         Toggle(l10n.toggleVirtualDisplay, isOn: $session.useVirtualDisplay)
-                        Toggle(l10n.toggleExclusiveVirtualDisplay, isOn: $session.exclusiveVirtualDisplay)
+                        Toggle(l10n.toggleKeepVirtualDisplayOnDisconnect, isOn: $session.keepVirtualDisplayOnDisconnect)
                             .disabled(!session.useVirtualDisplay)
                         Toggle(l10n.toggleLocalCursor, isOn: $session.localCursorEnabled)
                         Toggle(l10n.toggleGamepad, isOn: $session.gamepadEnabled)

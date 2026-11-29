@@ -122,6 +122,24 @@ bool ConnectTcpWithTimeout(int fd, const sockaddr_in &addr, int timeoutMs, int &
     }
 }
 
+bool ResolveIpv4Address(const char *hostStr, uint16_t port, sockaddr_in &outAddr) {
+    if (!hostStr || std::strlen(hostStr) == 0) {
+        return false;
+    }
+    outAddr = {};
+    outAddr.sin_family = AF_INET;
+    outAddr.sin_port = htons(port);
+    if (inet_pton(AF_INET, hostStr, &outAddr.sin_addr) == 1) {
+        return true;
+    }
+    struct hostent *he = gethostbyname(hostStr);
+    if (!he || !he->h_addr_list[0]) {
+        return false;
+    }
+    std::memcpy(&outAddr.sin_addr, he->h_addr_list[0], sizeof(in_addr));
+    return true;
+}
+
 nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
     nn::proto::StreamConfig cfg{};
     cfg.width = c.width;
@@ -134,8 +152,10 @@ nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
     cfg.intra_refresh_frames = 30;
     cfg.flags = 0;
     if (c.hdrEnabled) cfg.flags |= nn::proto::kConfigHdrEnabled;
-    if (c.useVirtualDisplay) cfg.flags |= nn::proto::kConfigUseVirtualDisplay;
-    if (c.exclusiveVirtualDisplay) cfg.flags |= nn::proto::kConfigExclusiveVirtualDisplay;
+    if (c.useVirtualDisplay) {
+        cfg.flags |= nn::proto::kConfigUseVirtualDisplay | nn::proto::kConfigExclusiveVirtualDisplay;
+    }
+    if (c.keepVirtualDisplayOnDisconnect) cfg.flags |= nn::proto::kConfigKeepVirtualDisplayOnDisconnect;
     if (c.localCursorEnabled) cfg.flags |= nn::proto::kConfigLocalCursorEnabled;
     if (c.audioEnabled) cfg.flags |= nn::proto::kConfigAudioEnabled;
     if (c.gamepadEnabled) cfg.flags |= nn::proto::kConfigGamepadEnabled;
@@ -199,12 +219,20 @@ nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
 }
 
 - (BOOL)sendControlType:(nn::proto::ControlMsgType)type payload:(const void *)payload length:(uint32_t)len {
+    return [self sendControlType:type flags:nn::proto::kControlFlagNone payload:payload length:len];
+}
+
+- (BOOL)sendControlType:(nn::proto::ControlMsgType)type
+                  flags:(uint16_t)flags
+                payload:(const void *)payload
+                 length:(uint32_t)len {
     std::lock_guard<std::mutex> lock(_tcpSendMutex);
     if (_tcpFd < 0) return NO;
 
     nn::proto::ControlHeader hdr{};
     hdr.magic = nn::proto::kMagic;
     hdr.msg_type = static_cast<uint16_t>(type);
+    hdr.flags = flags;
     hdr.payload_len = len;
     if (!SendAllFd(_tcpFd, &hdr, sizeof(hdr))) {
         return NO;
@@ -270,19 +298,13 @@ static NSString *LocText(NSString *zh, NSString *en) {
     }
 
     sockaddr_in tcpAddr{};
-    tcpAddr.sin_family = AF_INET;
-    tcpAddr.sin_port = htons(controlPort);
-    if (inet_pton(AF_INET, hostStr, &tcpAddr.sin_addr) != 1) {
-        struct hostent *he = gethostbyname(hostStr);
-        if (!he || !he->h_addr_list[0]) {
-            if (outError) {
-                *outError = [NSError errorWithDomain:@"nnStream"
-                                                code:2
-                                            userInfo:@{NSLocalizedDescriptionKey: LocText(@"无法解析主机地址", @"Unable to resolve host address")}];
-            }
-            return NO;
+    if (!ResolveIpv4Address(hostStr, controlPort, tcpAddr)) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"nnStream"
+                                            code:2
+                                        userInfo:@{NSLocalizedDescriptionKey: LocText(@"无法解析主机地址", @"Unable to resolve host address")}];
         }
-        std::memcpy(&tcpAddr.sin_addr, he->h_addr_list[0], sizeof(in_addr));
+        return NO;
     }
 
     // 1. Open TCP control socket with TCP_NODELAY.
@@ -593,8 +615,20 @@ static NSString *LocText(NSString *zh, NSString *en) {
 }
 
 - (void)disconnect {
+    [self disconnectWithForceRestoreDisplay:NO];
+}
+
+- (void)disconnectWithForceRestoreDisplay:(BOOL)forceRestoreDisplay {
     if (_connected.exchange(false)) {
-        [self sendControlType:nn::proto::ControlMsgType::StopStream payload:nullptr length:0];
+        const uint16_t flags = forceRestoreDisplay
+                                   ? nn::proto::kControlFlagForceRestoreDisplay
+                                   : nn::proto::kControlFlagNone;
+        [self sendControlType:nn::proto::ControlMsgType::StopStream flags:flags payload:nullptr length:0];
+        if (_tcpFd >= 0) {
+            shutdown(_tcpFd, SHUT_WR);
+            // Allow the 12-byte StopStream header + FIN to flush before closing the socket.
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
     }
     _running = false;
 
@@ -624,6 +658,47 @@ static NSString *LocText(NSString *zh, NSString *en) {
     } else if (_pingThread.joinable()) {
         _pingThread.detach();
     }
+}
+
++ (BOOL)sendForceRestoreDisplayToHost:(NSString *)host
+                          controlPort:(uint16_t)controlPort
+                            timeoutMs:(int)timeoutMs {
+    const char *hostStr = [host UTF8String];
+    sockaddr_in tcpAddr{};
+    if (!ResolveIpv4Address(hostStr, controlPort, tcpAddr)) {
+        return NO;
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) {
+        return NO;
+    }
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+
+    int connectErr = 0;
+    if (!ConnectTcpWithTimeout(fd, tcpAddr, timeoutMs > 0 ? timeoutMs : 1000, connectErr)) {
+        close(fd);
+        return NO;
+    }
+
+    nn::proto::ControlHeader hdr{};
+    hdr.magic = nn::proto::kMagic;
+    hdr.msg_type = static_cast<uint16_t>(nn::proto::ControlMsgType::StopStream);
+    hdr.flags = nn::proto::kControlFlagForceRestoreDisplay;
+    hdr.payload_len = 0;
+
+    const bool sent = SendAllFd(fd, &hdr, sizeof(hdr));
+    if (sent) {
+        shutdown(fd, SHUT_WR);
+        pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        poll(&pfd, 1, 100);
+    }
+    close(fd);
+    return sent ? YES : NO;
 }
 
 - (void)sendMouseAbsX:(uint16_t)normX y:(uint16_t)normY {

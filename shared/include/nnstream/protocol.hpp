@@ -57,10 +57,16 @@ enum StreamConfigFlags : uint32_t {
     kConfigNone = 0,
     kConfigHdrEnabled = 1u << 0,
     kConfigUseVirtualDisplay = 1u << 1,
-    kConfigExclusiveVirtualDisplay = 1u << 2, // Disable dummy plug & force virtual display primary
-    kConfigLocalCursorEnabled = 1u << 3,      // Hide cursor in video, render locally on macOS
+    kConfigExclusiveVirtualDisplay = 1u << 2,       // Disable other displays & force virtual display primary
+    kConfigLocalCursorEnabled = 1u << 3,            // Hide cursor in video, render locally on macOS
     kConfigAudioEnabled = 1u << 4,
     kConfigGamepadEnabled = 1u << 5,
+    kConfigKeepVirtualDisplayOnDisconnect = 1u << 6, // Keep virtual display warm for 5 min after disconnect
+};
+
+enum ControlHeaderFlags : uint16_t {
+    kControlFlagNone = 0,
+    kControlFlagForceRestoreDisplay = 1u << 0, // For StopStream: immediately destroy virtual display & restore original topology
 };
 
 enum MouseButtonId : uint8_t {

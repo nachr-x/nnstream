@@ -100,7 +100,9 @@ public:
 
         nn::win::ServerCallbacks cbs{};
         cbs.on_start_stream = [this](const nn::proto::StreamConfig& cfg) { StartStream(cfg); };
-        cbs.on_stop_stream = [this]() { StopStream(); };
+        cbs.on_stop_stream = [this](bool force_restore) {
+            StopStream(force_restore ? DisplayStopAction::ImmediateRestore : DisplayStopAction::UseConfigPolicy);
+        };
         cbs.on_update_config = [this](const nn::proto::StreamConfig& cfg) { UpdateConfig(cfg); };
         cbs.on_request_idr = [this]() { force_idr_ = true; };
         cbs.on_mouse_abs = [this](const auto& p) {
@@ -168,7 +170,7 @@ public:
     }
 
     void Stop() {
-        StopStream(/*immediate_restore=*/true);
+        StopStream(DisplayStopAction::ImmediateRestore);
         server_.Stop();
         if (injector_) {
             injector_->Shutdown();
@@ -207,10 +209,16 @@ public:
     }
 
 private:
+    enum class DisplayStopAction {
+        KeepForReconnect,
+        UseConfigPolicy,
+        ImmediateRestore,
+    };
+
     void StartStream(const nn::proto::StreamConfig& cfg) {
         // Cancel any pending idle display teardown so we reuse the warm virtual display instantaneously.
         vdd_restore_deadline_ms_ = 0;
-        StopStream(/*immediate_restore=*/false);
+        StopStream(DisplayStopAction::KeepForReconnect);
         {
             std::lock_guard<std::mutex> lock(cfg_mutex_);
             active_cfg_ = cfg;
@@ -218,6 +226,7 @@ private:
         active_width_ = cfg.width;
         active_height_ = cfg.height;
         active_hdr_ = (cfg.flags & nn::proto::kConfigHdrEnabled) != 0;
+        keep_vdd_on_disconnect_ = (cfg.flags & nn::proto::kConfigKeepVirtualDisplayOnDisconnect) != 0;
         streaming_ = true;
         force_idr_ = true;
         PublishStatus();
@@ -229,7 +238,7 @@ private:
         stream_thread_ = std::thread(&HostApp::StreamLoop, this);
     }
 
-    void StopStream(bool immediate_restore = false) {
+    void StopStream(DisplayStopAction display_action = DisplayStopAction::UseConfigPolicy) {
         streaming_ = false;
         active_hdr_ = false;
         audio_capture_.Stop();
@@ -240,15 +249,27 @@ private:
         if (stream_thread_.joinable()) {
             stream_thread_.join();
         }
-        if (immediate_restore) {
+        if (display_action == DisplayStopAction::ImmediateRestore) {
             vdd_restore_deadline_ms_ = 0;
-            nn::win::SyncThreadToInputDesktop();
-            display_mgr_.RestoreOriginalTopology();
-        } else if (display_mgr_.HasPendingVirtualDisplay()) {
-            // Keep Zako HDR warm for 5 minutes so rapid disconnect/reconnect skips display hotplug churn
-            // (eliminating Windows 11 Explorer auto-hide taskbar AppBar bugs & cutting reconnect to <0.2s).
-            vdd_restore_deadline_ms_ = GetTickCount64() + kVirtualDisplayIdleGraceMs;
-            std::cout << "[Host] Keeping virtual display warm for 5 minutes before auto-restoring original topology.\n";
+            if (display_mgr_.HasPendingVirtualDisplay()) {
+                std::cout << "[Host] Immediate display restore requested; restoring original display topology...\n";
+                nn::win::SyncThreadToInputDesktop();
+                display_mgr_.RestoreOriginalTopology();
+            }
+        } else if (display_action == DisplayStopAction::UseConfigPolicy &&
+                   display_mgr_.HasPendingVirtualDisplay()) {
+            if (keep_vdd_on_disconnect_.load()) {
+                // Optional warm standby: keep Zako HDR warm for 5 minutes so rapid reconnect skips hotplug churn.
+                if (vdd_restore_deadline_ms_.load() == 0) {
+                    std::cout << "[Host] Keeping virtual display warm for 5 minutes before auto-restoring original topology.\n";
+                }
+                vdd_restore_deadline_ms_ = GetTickCount64() + kVirtualDisplayIdleGraceMs;
+            } else {
+                vdd_restore_deadline_ms_ = 0;
+                std::cout << "[Host] Stream ended; restoring original display topology immediately...\n";
+                nn::win::SyncThreadToInputDesktop();
+                display_mgr_.RestoreOriginalTopology();
+            }
         }
         PublishStatus();
     }
@@ -259,6 +280,7 @@ private:
             (cfg.width != active_cfg_.width || cfg.height != active_cfg_.height || cfg.fps != active_cfg_.fps ||
              cfg.codec != active_cfg_.codec);
         active_cfg_ = cfg;
+        keep_vdd_on_disconnect_ = (cfg.flags & nn::proto::kConfigKeepVirtualDisplayOnDisconnect) != 0;
         if (resolution_or_fps_changed) {
             need_pipeline_reinit_ = true;
         } else {
@@ -280,7 +302,6 @@ private:
         }
 
         const bool want_vdd = (cfg.flags & nn::proto::kConfigUseVirtualDisplay) != 0;
-        const bool exclusive_vdd = (cfg.flags & nn::proto::kConfigExclusiveVirtualDisplay) != 0;
         const bool want_hdr = (cfg.flags & nn::proto::kConfigHdrEnabled) != 0 &&
                               cfg.codec == static_cast<uint8_t>(nn::proto::CodecType::Hevc10BitHdr);
         const bool local_cursor = (cfg.flags & nn::proto::kConfigLocalCursorEnabled) != 0;
@@ -291,11 +312,14 @@ private:
             dreq.width = cfg.width;
             dreq.height = cfg.height;
             dreq.fps = cfg.fps;
-            dreq.exclusive_virtual_display = exclusive_vdd;
+            dreq.exclusive_virtual_display = true;
             dreq.enable_hdr = want_hdr;
             if (!display_mgr_.ApplyStreamDisplay(dreq, err)) {
                 std::cerr << "[Stream] DisplayManager warning: " << err << "\n";
             }
+        } else if (display_mgr_.HasPendingVirtualDisplay()) {
+            std::cout << "[Stream] Virtual display disabled for this session; restoring original display topology...\n";
+            display_mgr_.RestoreOriginalTopology();
         }
 
         nn::win::DxgiCapture capture;
@@ -546,6 +570,7 @@ private:
     std::atomic<uint16_t> active_height_{0};
     std::atomic<bool> active_hdr_{false};
     std::atomic<bool> streaming_{false};
+    std::atomic<bool> keep_vdd_on_disconnect_{false};
     std::atomic<uint64_t> vdd_restore_deadline_ms_{0};
     std::atomic<bool> force_idr_{false};
     std::atomic<bool> need_pipeline_reinit_{false};

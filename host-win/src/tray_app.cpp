@@ -562,7 +562,7 @@ private:
             status_line = buf;
         } else if (service_running_) {
             if (has_worker_snap_ && snap_.vdd_warm_standby) {
-                status_line = std::wstring(zh ? L"● 待机（虚拟屏保活） · " : L"● Standby (VDD Warm) · ") +
+                status_line = std::wstring(zh ? L"● 待机（虚拟显示器待命） · " : L"● Standby (Virtual Display) · ") +
                               Utf8ToWide(cached_local_ip_);
             } else {
                 status_line = std::wstring(zh ? L"● 运行中 · " : L"● Ready · ") + Utf8ToWide(cached_local_ip_);
@@ -613,7 +613,7 @@ private:
             AppendMenuW(menu,
                         MF_STRING,
                         kCmdRestoreDisplay,
-                        zh ? L"立即恢复默认显示器" : L"Restore Physical Display Now");
+                        zh ? L"恢复原显示器" : L"Restore Original Display");
         }
 
         AppendMenuW(menu, MF_STRING, kCmdOpenLog, zh ? L"打开运行日志" : L"Open Log File");
