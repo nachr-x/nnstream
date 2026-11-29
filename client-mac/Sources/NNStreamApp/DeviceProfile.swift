@@ -1,0 +1,148 @@
+import Foundation
+
+struct DeviceProfile: Identifiable, Codable, Equatable {
+    static let validFpsOptions: Set<Int> = [30, 60, 90, 120, 144]
+    static let validFecOptions: Set<Int> = [0, 10, 15, 20]
+
+    var id: UUID
+    var name: String
+    var host: String
+    var lastGpuName: String
+    var resolutionPresetKey: String
+    var customWidth: Int
+    var customHeight: Int
+    var targetFps: Int
+    var bitrateMbps: Double
+    var fecPercent: Int
+    var hdrEnabled: Bool
+    var brightnessScale: Double
+    var useVirtualDisplay: Bool
+    var keepVirtualDisplayOnDisconnect: Bool
+    var localCursorEnabled: Bool
+    var gamepadEnabled: Bool
+    var swapCommandToCtrl: Bool
+
+    init(
+        id: UUID = UUID(),
+        name: String = "",
+        host: String = "",
+        lastGpuName: String = "",
+        resolutionPresetKey: String = ResolutionPreset.uhd4K.storageKey,
+        customWidth: Int = 3840,
+        customHeight: Int = 2160,
+        targetFps: Int = 120,
+        bitrateMbps: Double = 200.0,
+        fecPercent: Int = 10,
+        hdrEnabled: Bool = true,
+        brightnessScale: Double = 1.0,
+        useVirtualDisplay: Bool = true,
+        keepVirtualDisplayOnDisconnect: Bool = false,
+        localCursorEnabled: Bool = true,
+        gamepadEnabled: Bool = true,
+        swapCommandToCtrl: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.host = host
+        self.lastGpuName = lastGpuName
+        self.resolutionPresetKey = resolutionPresetKey
+        self.customWidth = customWidth
+        self.customHeight = customHeight
+        self.targetFps = targetFps
+        self.bitrateMbps = bitrateMbps
+        self.fecPercent = fecPercent
+        self.hdrEnabled = hdrEnabled
+        self.brightnessScale = brightnessScale
+        self.useVirtualDisplay = useVirtualDisplay
+        self.keepVirtualDisplayOnDisconnect = keepVirtualDisplayOnDisconnect
+        self.localCursorEnabled = localCursorEnabled
+        self.gamepadEnabled = gamepadEnabled
+        self.swapCommandToCtrl = swapCommandToCtrl
+        sanitize()
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
+        host = try container.decodeIfPresent(String.self, forKey: .host) ?? ""
+        lastGpuName = try container.decodeIfPresent(String.self, forKey: .lastGpuName) ?? ""
+        resolutionPresetKey = try container.decodeIfPresent(String.self, forKey: .resolutionPresetKey) ?? ResolutionPreset.uhd4K.storageKey
+        customWidth = try container.decodeIfPresent(Int.self, forKey: .customWidth) ?? 3840
+        customHeight = try container.decodeIfPresent(Int.self, forKey: .customHeight) ?? 2160
+        targetFps = try container.decodeIfPresent(Int.self, forKey: .targetFps) ?? 120
+        bitrateMbps = try container.decodeIfPresent(Double.self, forKey: .bitrateMbps) ?? 200.0
+        fecPercent = try container.decodeIfPresent(Int.self, forKey: .fecPercent) ?? 10
+        hdrEnabled = try container.decodeIfPresent(Bool.self, forKey: .hdrEnabled) ?? true
+        brightnessScale = try container.decodeIfPresent(Double.self, forKey: .brightnessScale) ?? 1.0
+        useVirtualDisplay = try container.decodeIfPresent(Bool.self, forKey: .useVirtualDisplay) ?? true
+        keepVirtualDisplayOnDisconnect = try container.decodeIfPresent(Bool.self, forKey: .keepVirtualDisplayOnDisconnect) ?? false
+        localCursorEnabled = try container.decodeIfPresent(Bool.self, forKey: .localCursorEnabled) ?? true
+        gamepadEnabled = try container.decodeIfPresent(Bool.self, forKey: .gamepadEnabled) ?? true
+        swapCommandToCtrl = try container.decodeIfPresent(Bool.self, forKey: .swapCommandToCtrl) ?? false
+        sanitize()
+    }
+
+    static func makeDefault(name: String = "", host: String = "") -> DeviceProfile {
+        DeviceProfile(name: name, host: host)
+    }
+
+    mutating func sanitize() {
+        if let preset = ResolutionPreset(storageKey: resolutionPresetKey) {
+            resolutionPresetKey = preset.storageKey
+        } else {
+            resolutionPresetKey = ResolutionPreset.uhd4K.storageKey
+        }
+        customWidth = max(640, min(7680, customWidth))
+        customHeight = max(480, min(4320, customHeight))
+        if !Self.validFpsOptions.contains(targetFps) {
+            targetFps = 120
+        }
+        bitrateMbps = max(20.0, min(300.0, (bitrateMbps / 10.0).rounded() * 10.0))
+        if !Self.validFecOptions.contains(fecPercent) {
+            fecPercent = 10
+        }
+        brightnessScale = max(0.7, min(1.5, (brightnessScale * 20.0).rounded() / 20.0))
+    }
+
+    var resolutionPreset: ResolutionPreset {
+        get { ResolutionPreset(storageKey: resolutionPresetKey) ?? .uhd4K }
+        set { resolutionPresetKey = newValue.storageKey }
+    }
+
+    var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var trimmedHost: String {
+        host.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var isBlank: Bool {
+        trimmedName.isEmpty && trimmedHost.isEmpty
+    }
+
+    func displayTitle(l10n: L10n) -> String {
+        if !trimmedName.isEmpty {
+            return trimmedName
+        }
+        if !trimmedHost.isEmpty {
+            return trimmedHost
+        }
+        return l10n.deviceUntitled
+    }
+
+    var shortResolutionTag: String {
+        switch resolutionPreset {
+        case .xdr5K: return "5K"
+        case .uhd4K: return "4K"
+        case .qhd2K: return "2K"
+        case .fhd1080p: return "1080p"
+        case .custom: return "\(customWidth)×\(customHeight)"
+        }
+    }
+
+    var modeSummary: String {
+        "\(shortResolutionTag) · \(targetFps)Hz · \(hdrEnabled ? "HDR" : "SDR")"
+    }
+}

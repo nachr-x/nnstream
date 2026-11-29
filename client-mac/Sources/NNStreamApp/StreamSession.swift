@@ -59,6 +59,11 @@ enum ResolutionPreset: String, CaseIterable, Identifiable {
 
 private enum PrefsKey {
     static let language = "nn.language"
+    static let showStatsHud = "nn.showStatsHud"
+    static let devices = "nn.devices"
+    static let selectedDeviceId = "nn.selectedDeviceId"
+
+    // Legacy flat keys migrated once into the first DeviceProfile.
     static let host = "nn.host"
     static let resolutionPreset = "nn.resolutionPreset"
     static let customWidth = "nn.customWidth"
@@ -73,15 +78,16 @@ private enum PrefsKey {
     static let localCursorEnabled = "nn.localCursorEnabled"
     static let gamepadEnabled = "nn.gamepadEnabled"
     static let swapCommandToCtrl = "nn.swapCommandToCtrl"
-    static let showStatsHud = "nn.showStatsHud"
 }
 
 @MainActor
 final class StreamSession: ObservableObject {
-    private static let validFpsOptions: Set<Int> = [30, 60, 90, 120, 144]
-    private static let validFecOptions: Set<Int> = [0, 10, 15, 20]
-
     private var isLoadingPreferences = true
+    private var isSwitchingDevice = false
+
+    // Saved devices (persisted as JSON in UserDefaults)
+    @Published var devices: [DeviceProfile] = []
+    @Published var selectedDeviceId: UUID = UUID()
 
     // Interface language (Auto / English / Simplified Chinese)
     @Published var appLanguage: AppLanguage = .system {
@@ -97,47 +103,52 @@ final class StreamSession: ObservableObject {
 
     var l10n: L10n { L10n(isChinese: appLanguage.isChinese) }
 
-    // Configurable connection & stream parameters
-    @Published var hostAddress: String = ""
+    // Configurable per-device connection & stream parameters
+    @Published var deviceName: String = "" {
+        didSet { syncCurrentDeviceFromSession() }
+    }
+    @Published var hostAddress: String = "" {
+        didSet { syncCurrentDeviceFromSession() }
+    }
     @Published var resolutionPreset: ResolutionPreset = .uhd4K {
-        didSet { savePref(resolutionPreset.storageKey, forKey: PrefsKey.resolutionPreset) }
+        didSet { syncCurrentDeviceFromSession() }
     }
     @Published var customWidth: Int = 3840 {
-        didSet { savePref(customWidth, forKey: PrefsKey.customWidth) }
+        didSet { syncCurrentDeviceFromSession() }
     }
     @Published var customHeight: Int = 2160 {
-        didSet { savePref(customHeight, forKey: PrefsKey.customHeight) }
+        didSet { syncCurrentDeviceFromSession() }
     }
     @Published var targetFps: Int = 120 {
-        didSet { savePref(targetFps, forKey: PrefsKey.targetFps) }
+        didSet { syncCurrentDeviceFromSession() }
     }
     @Published var bitrateMbps: Double = 200 {
-        didSet { savePref(bitrateMbps, forKey: PrefsKey.bitrateMbps) }
+        didSet { syncCurrentDeviceFromSession() }
     }
     @Published var fecPercent: Int = 10 {
-        didSet { savePref(fecPercent, forKey: PrefsKey.fecPercent) }
+        didSet { syncCurrentDeviceFromSession() }
     }
     @Published var hdrEnabled: Bool = true {
-        didSet { savePref(hdrEnabled, forKey: PrefsKey.hdrEnabled) }
+        didSet { syncCurrentDeviceFromSession() }
     }
     @Published var brightnessScale: Double = 1.0 {
-        didSet { savePref(brightnessScale, forKey: PrefsKey.brightnessScale) }
+        didSet { syncCurrentDeviceFromSession() }
     }
     @Published var hostSdrWhiteNits: Int = 80
     @Published var useVirtualDisplay: Bool = true {
-        didSet { savePref(useVirtualDisplay, forKey: PrefsKey.useVirtualDisplay) }
+        didSet { syncCurrentDeviceFromSession() }
     }
     @Published var keepVirtualDisplayOnDisconnect: Bool = false {
-        didSet { savePref(keepVirtualDisplayOnDisconnect, forKey: PrefsKey.keepVirtualDisplayOnDisconnect) }
+        didSet { syncCurrentDeviceFromSession() }
     }
     @Published var localCursorEnabled: Bool = true {
-        didSet { savePref(localCursorEnabled, forKey: PrefsKey.localCursorEnabled) }
+        didSet { syncCurrentDeviceFromSession() }
     }
     @Published var gamepadEnabled: Bool = true {
-        didSet { savePref(gamepadEnabled, forKey: PrefsKey.gamepadEnabled) }
+        didSet { syncCurrentDeviceFromSession() }
     }
     @Published var swapCommandToCtrl: Bool = false {
-        didSet { savePref(swapCommandToCtrl, forKey: PrefsKey.swapCommandToCtrl) }
+        didSet { syncCurrentDeviceFromSession() }
     }
     @Published var showStatsHud: Bool = true {
         didSet { savePref(showStatsHud, forKey: PrefsKey.showStatsHud) }
@@ -163,10 +174,19 @@ final class StreamSession: ObservableObject {
     private var statsTimer: Timer?
     private var connectAttemptId: UInt64 = 0
     private var activeSessionHost: String?
+    private var activeSessionDeviceName: String = ""
     private var activeSessionUsedVirtualDisplay = false
     private var activeSessionKeepVddOnDisconnect = false
     private var warmStandbyHost: String?
     private var warmStandbyExpiresAt: Date?
+
+    var selectedDevice: DeviceProfile? {
+        devices.first(where: { $0.id == selectedDeviceId })
+    }
+
+    var activeSessionDisplayName: String {
+        activeSessionDeviceName.isEmpty ? (activeSessionHost ?? hostAddress) : activeSessionDeviceName
+    }
 
     var activeStreamUsesVirtualDisplay: Bool {
         isConnected && activeSessionUsedVirtualDisplay
@@ -199,6 +219,114 @@ final class StreamSession: ObservableObject {
         UserDefaults.standard.set(value, forKey: key)
     }
 
+    private func saveDevices() {
+        if let data = try? JSONEncoder().encode(devices) {
+            UserDefaults.standard.set(data, forKey: PrefsKey.devices)
+        }
+    }
+
+    private func saveSelectedDeviceId() {
+        UserDefaults.standard.set(selectedDeviceId.uuidString, forKey: PrefsKey.selectedDeviceId)
+    }
+
+    private func applyDeviceToSession(_ device: DeviceProfile) {
+        isSwitchingDevice = true
+        defer { isSwitchingDevice = false }
+
+        deviceName = device.name
+        hostAddress = device.host
+        resolutionPreset = device.resolutionPreset
+        customWidth = device.customWidth
+        customHeight = device.customHeight
+        targetFps = device.targetFps
+        bitrateMbps = device.bitrateMbps
+        fecPercent = device.fecPercent
+        hdrEnabled = device.hdrEnabled
+        brightnessScale = device.brightnessScale
+        useVirtualDisplay = device.useVirtualDisplay
+        keepVirtualDisplayOnDisconnect = device.keepVirtualDisplayOnDisconnect
+        localCursorEnabled = device.localCursorEnabled
+        gamepadEnabled = device.gamepadEnabled
+        swapCommandToCtrl = device.swapCommandToCtrl
+    }
+
+    private func syncCurrentDeviceFromSession() {
+        guard !isLoadingPreferences && !isSwitchingDevice else { return }
+        guard let idx = devices.firstIndex(where: { $0.id == selectedDeviceId }) else { return }
+
+        let current = devices[idx]
+        let updated = DeviceProfile(
+            id: current.id,
+            name: deviceName,
+            host: hostAddress,
+            lastGpuName: current.lastGpuName,
+            resolutionPresetKey: resolutionPreset.storageKey,
+            customWidth: customWidth,
+            customHeight: customHeight,
+            targetFps: targetFps,
+            bitrateMbps: bitrateMbps,
+            fecPercent: fecPercent,
+            hdrEnabled: hdrEnabled,
+            brightnessScale: brightnessScale,
+            useVirtualDisplay: useVirtualDisplay,
+            keepVirtualDisplayOnDisconnect: keepVirtualDisplayOnDisconnect,
+            localCursorEnabled: localCursorEnabled,
+            gamepadEnabled: gamepadEnabled,
+            swapCommandToCtrl: swapCommandToCtrl
+        )
+        if current != updated {
+            devices[idx] = updated
+            saveDevices()
+        }
+    }
+
+    private func migrateLegacyDevice(from defaults: UserDefaults) -> DeviceProfile {
+        var profile = DeviceProfile.makeDefault()
+        profile.host = defaults.string(forKey: PrefsKey.host) ?? ""
+        if let rawPreset = defaults.string(forKey: PrefsKey.resolutionPreset),
+           let preset = ResolutionPreset(storageKey: rawPreset) {
+            profile.resolutionPreset = preset
+        }
+        if defaults.object(forKey: PrefsKey.customWidth) != nil {
+            profile.customWidth = defaults.integer(forKey: PrefsKey.customWidth)
+        }
+        if defaults.object(forKey: PrefsKey.customHeight) != nil {
+            profile.customHeight = defaults.integer(forKey: PrefsKey.customHeight)
+        }
+        if defaults.object(forKey: PrefsKey.targetFps) != nil {
+            profile.targetFps = defaults.integer(forKey: PrefsKey.targetFps)
+        }
+        if defaults.object(forKey: PrefsKey.bitrateMbps) != nil {
+            profile.bitrateMbps = defaults.double(forKey: PrefsKey.bitrateMbps)
+        }
+        if defaults.object(forKey: PrefsKey.fecPercent) != nil {
+            profile.fecPercent = defaults.integer(forKey: PrefsKey.fecPercent)
+        }
+        if defaults.object(forKey: PrefsKey.hdrEnabled) != nil {
+            profile.hdrEnabled = defaults.bool(forKey: PrefsKey.hdrEnabled)
+        }
+        if defaults.object(forKey: PrefsKey.brightnessScale) != nil {
+            profile.brightnessScale = defaults.double(forKey: PrefsKey.brightnessScale)
+        }
+        if defaults.object(forKey: PrefsKey.useVirtualDisplay) != nil {
+            profile.useVirtualDisplay = defaults.bool(forKey: PrefsKey.useVirtualDisplay)
+        }
+        if defaults.object(forKey: PrefsKey.keepVirtualDisplayOnDisconnect) != nil {
+            profile.keepVirtualDisplayOnDisconnect = defaults.bool(forKey: PrefsKey.keepVirtualDisplayOnDisconnect)
+        }
+        if defaults.object(forKey: PrefsKey.localCursorEnabled) != nil {
+            profile.localCursorEnabled = defaults.bool(forKey: PrefsKey.localCursorEnabled)
+        }
+        if defaults.object(forKey: PrefsKey.gamepadEnabled) != nil {
+            profile.gamepadEnabled = defaults.bool(forKey: PrefsKey.gamepadEnabled)
+        }
+        if defaults.object(forKey: PrefsKey.swapCommandToCtrl) != nil {
+            profile.swapCommandToCtrl = defaults.bool(forKey: PrefsKey.swapCommandToCtrl)
+        }
+        profile.sanitize()
+        return profile
+    }
+
     private func loadPreferences() {
         isLoadingPreferences = true
         defer { isLoadingPreferences = false }
@@ -210,67 +338,95 @@ final class StreamSession: ObservableObject {
         }
         statusMessage = l10n.statusNotConnected
 
-        hostAddress = defaults.string(forKey: PrefsKey.host) ?? ""
-
-        if let rawPreset = defaults.string(forKey: PrefsKey.resolutionPreset),
-           let preset = ResolutionPreset(storageKey: rawPreset) {
-            resolutionPreset = preset
-        }
-
-        if defaults.object(forKey: PrefsKey.customWidth) != nil {
-            customWidth = max(640, min(7680, defaults.integer(forKey: PrefsKey.customWidth)))
-        }
-        if defaults.object(forKey: PrefsKey.customHeight) != nil {
-            customHeight = max(480, min(4320, defaults.integer(forKey: PrefsKey.customHeight)))
-        }
-
-        if defaults.object(forKey: PrefsKey.targetFps) != nil {
-            let savedFps = defaults.integer(forKey: PrefsKey.targetFps)
-            if Self.validFpsOptions.contains(savedFps) {
-                targetFps = savedFps
-            }
-        }
-
-        if defaults.object(forKey: PrefsKey.bitrateMbps) != nil {
-            let savedBitrate = defaults.double(forKey: PrefsKey.bitrateMbps)
-            let clamped = max(20.0, min(300.0, (savedBitrate / 10.0).rounded() * 10.0))
-            bitrateMbps = clamped
-        }
-
-        if defaults.object(forKey: PrefsKey.fecPercent) != nil {
-            let savedFec = defaults.integer(forKey: PrefsKey.fecPercent)
-            if Self.validFecOptions.contains(savedFec) {
-                fecPercent = savedFec
-            }
-        }
-
-        if defaults.object(forKey: PrefsKey.hdrEnabled) != nil {
-            hdrEnabled = defaults.bool(forKey: PrefsKey.hdrEnabled)
-        }
-
-        if defaults.object(forKey: PrefsKey.brightnessScale) != nil {
-            let savedScale = defaults.double(forKey: PrefsKey.brightnessScale)
-            let clamped = max(0.7, min(1.5, (savedScale * 20.0).rounded() / 20.0))
-            brightnessScale = clamped
-        }
-
-        if defaults.object(forKey: PrefsKey.useVirtualDisplay) != nil {
-            useVirtualDisplay = defaults.bool(forKey: PrefsKey.useVirtualDisplay)
-        }
-        if defaults.object(forKey: PrefsKey.keepVirtualDisplayOnDisconnect) != nil {
-            keepVirtualDisplayOnDisconnect = defaults.bool(forKey: PrefsKey.keepVirtualDisplayOnDisconnect)
-        }
-        if defaults.object(forKey: PrefsKey.localCursorEnabled) != nil {
-            localCursorEnabled = defaults.bool(forKey: PrefsKey.localCursorEnabled)
-        }
-        if defaults.object(forKey: PrefsKey.gamepadEnabled) != nil {
-            gamepadEnabled = defaults.bool(forKey: PrefsKey.gamepadEnabled)
-        }
-        if defaults.object(forKey: PrefsKey.swapCommandToCtrl) != nil {
-            swapCommandToCtrl = defaults.bool(forKey: PrefsKey.swapCommandToCtrl)
-        }
         if defaults.object(forKey: PrefsKey.showStatsHud) != nil {
             showStatsHud = defaults.bool(forKey: PrefsKey.showStatsHud)
+        }
+
+        if let data = defaults.data(forKey: PrefsKey.devices),
+           let decoded = try? JSONDecoder().decode([DeviceProfile].self, from: data),
+           !decoded.isEmpty {
+            devices = decoded.map { item in
+                var sanitized = item
+                sanitized.sanitize()
+                return sanitized
+            }
+        } else {
+            let migrated = migrateLegacyDevice(from: defaults)
+            devices = [migrated]
+            saveDevices()
+        }
+
+        if let rawSelected = defaults.string(forKey: PrefsKey.selectedDeviceId),
+           let savedId = UUID(uuidString: rawSelected),
+           let matched = devices.first(where: { $0.id == savedId }) {
+            selectedDeviceId = matched.id
+            applyDeviceToSession(matched)
+        } else {
+            selectedDeviceId = devices[0].id
+            saveSelectedDeviceId()
+            applyDeviceToSession(devices[0])
+        }
+    }
+
+    func selectDevice(id: UUID) {
+        guard !isConnecting && !isConnected else { return }
+        guard selectedDeviceId != id else { return }
+        guard let device = devices.first(where: { $0.id == id }) else { return }
+        selectedDeviceId = id
+        saveSelectedDeviceId()
+        applyDeviceToSession(device)
+        statusMessage = l10n.statusNotConnected
+    }
+
+    func addDevice() {
+        guard !isConnecting && !isConnected else { return }
+        let profile = DeviceProfile.makeDefault()
+        devices.append(profile)
+        selectedDeviceId = profile.id
+        applyDeviceToSession(profile)
+        saveDevices()
+        saveSelectedDeviceId()
+        statusMessage = l10n.statusNotConnected
+    }
+
+    func duplicateDevice(id: UUID) {
+        guard !isConnecting && !isConnected else { return }
+        guard let idx = devices.firstIndex(where: { $0.id == id }) else { return }
+        var copy = devices[idx]
+        copy.id = UUID()
+        if !copy.trimmedName.isEmpty {
+            copy.name = "\(copy.trimmedName) \(l10n.deviceCopySuffix)"
+        }
+        devices.insert(copy, at: idx + 1)
+        selectedDeviceId = copy.id
+        applyDeviceToSession(copy)
+        saveDevices()
+        saveSelectedDeviceId()
+        statusMessage = l10n.statusNotConnected
+    }
+
+    func deleteDevice(id: UUID) {
+        guard !isConnecting && !isConnected && devices.count > 1 else { return }
+        guard let idx = devices.firstIndex(where: { $0.id == id }) else { return }
+        devices.remove(at: idx)
+        if selectedDeviceId == id {
+            let nextIdx = min(idx, devices.count - 1)
+            let next = devices[nextIdx]
+            selectedDeviceId = next.id
+            applyDeviceToSession(next)
+            saveSelectedDeviceId()
+            statusMessage = l10n.statusNotConnected
+        }
+        saveDevices()
+    }
+
+    func connectDevice(id: UUID) {
+        guard !isConnecting && !isConnected else { return }
+        if selectedDeviceId != id {
+            selectDevice(id: id)
+        }
+        if !hostAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            connect()
         }
     }
 
@@ -329,8 +485,9 @@ final class StreamSession: ObservableObject {
             statusMessage = l10n.statusEnterHostIp
             return
         }
+        let connectingDeviceId = selectedDeviceId
+        let connectingDisplayName = selectedDevice?.trimmedName ?? ""
         hostAddress = targetHost
-        UserDefaults.standard.set(targetHost, forKey: PrefsKey.host)
         metalView.swapCommandToCtrl = swapCommandToCtrl
         warmStandbyHost = nil
         warmStandbyExpiresAt = nil
@@ -448,12 +605,18 @@ final class StreamSession: ObservableObject {
                 self.audioPlayer.start(sampleRate: 48000, channels: 2)
                 self.gamepadManager.attach(core: self.core, enabled: self.gamepadEnabled)
                 self.activeSessionHost = targetHost
+                self.activeSessionDeviceName = connectingDisplayName
                 self.activeSessionUsedVirtualDisplay =
                     configC.useVirtualDisplay && self.core.serverCapabilities.hasVirtualDisplayDriver
                 self.activeSessionKeepVddOnDisconnect =
                     configC.useVirtualDisplay && configC.keepVirtualDisplayOnDisconnect
                 self.isConnected = true
                 self.serverGpuName = self.core.serverGpuName
+                if let idx = self.devices.firstIndex(where: { $0.id == connectingDeviceId }),
+                   self.devices[idx].lastGpuName != self.serverGpuName {
+                    self.devices[idx].lastGpuName = self.serverGpuName
+                    self.saveDevices()
+                }
                 ClientLogger.shared.info("Connected to host GPU='\(self.serverGpuName)' (\(reqW)x\(reqH)@\(reqFps)Hz \(reqBitrate)Mbps)")
                 self.statusMessage = self.l10n.statusConnected(
                     gpu: self.serverGpuName,
@@ -526,6 +689,7 @@ final class StreamSession: ObservableObject {
             warmStandbyExpiresAt = nil
         }
         activeSessionHost = nil
+        activeSessionDeviceName = ""
         activeSessionUsedVirtualDisplay = false
         activeSessionKeepVddOnDisconnect = false
 

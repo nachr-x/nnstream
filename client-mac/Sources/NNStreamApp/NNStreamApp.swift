@@ -561,6 +561,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             finish(alert.runModal())
         }
     }
+
+    func confirmDeleteDevice(_ device: DeviceProfile) {
+        guard let session = session,
+              !session.isConnecting,
+              !session.isConnected,
+              session.devices.count > 1 else {
+            return
+        }
+        if device.isBlank {
+            session.deleteDevice(id: device.id)
+            return
+        }
+        guard !isShowingCloseAlert && !isShowingQuitAlert else { return }
+
+        let l10n = session.l10n
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = l10n.alertDeleteDeviceTitle(device.displayTitle(l10n: l10n))
+        alert.informativeText = l10n.alertDeleteDeviceMessage
+        let deleteBtn = alert.addButton(withTitle: l10n.alertDeleteConfirm)
+        deleteBtn.hasDestructiveAction = true
+        let cancelBtn = alert.addButton(withTitle: l10n.alertCancel)
+        cancelBtn.keyEquivalent = "\u{1b}"
+
+        let finish: (NSApplication.ModalResponse) -> Void = { [weak session] response in
+            if response == .alertFirstButtonReturn {
+                session?.deleteDevice(id: device.id)
+            }
+        }
+
+        if let win = resolveMainWindow(), win.attachedSheet == nil {
+            alert.beginSheetModal(for: win, completionHandler: finish)
+        } else {
+            finish(alert.runModal())
+        }
+    }
+
+    func clearTextFocus() {
+        guard let win = resolveMainWindow() else { return }
+        win.makeFirstResponder(nil)
+    }
 }
 
 @main
@@ -739,7 +780,7 @@ struct ContentView: View {
                 setupPanel
             }
         }
-        .navigationTitle(session.isConnected ? "nnStream · \(session.hostAddress)" : "nnStream")
+        .navigationTitle(session.isConnected ? "nnStream · \(session.activeSessionDisplayName)" : "nnStream")
         .onChange(of: session.isConnected) { wasConnected, connected in
             if !connected {
                 session.showStatsPopover = false
@@ -763,6 +804,11 @@ struct ContentView: View {
                 DispatchQueue.main.async {
                     session.metalView.window?.makeFirstResponder(session.metalView)
                 }
+            }
+        }
+        .onChange(of: session.selectedDeviceId) { _, _ in
+            DispatchQueue.main.async {
+                appDelegate.clearTextFocus()
             }
         }
     }
@@ -799,191 +845,383 @@ struct ContentView: View {
         let sliderWidth: CGFloat = 260
         let valueWidth: CGFloat = 72
 
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("nnStream")
-                            .font(.system(size: 28, weight: .bold))
-                        Text(l10n.subtitle)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    VStack(alignment: .trailing, spacing: 6) {
-                        Menu {
-                            ForEach(AppLanguage.allCases) { lang in
-                                Button {
-                                    session.appLanguage = lang
-                                } label: {
-                                    if session.appLanguage == lang {
-                                        Label(lang.menuTitle(isChinese: l10n.isChinese), systemImage: "checkmark")
-                                    } else {
-                                        Text(lang.menuTitle(isChinese: l10n.isChinese))
+        return HStack(spacing: 0) {
+            deviceSidebar
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("nnStream")
+                                .font(.system(size: 28, weight: .bold))
+                            Text(l10n.subtitle)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 6) {
+                            Menu {
+                                ForEach(AppLanguage.allCases) { lang in
+                                    Button {
+                                        session.appLanguage = lang
+                                    } label: {
+                                        if session.appLanguage == lang {
+                                            Label(lang.menuTitle(isChinese: l10n.isChinese), systemImage: "checkmark")
+                                        } else {
+                                            Text(lang.menuTitle(isChinese: l10n.isChinese))
+                                        }
                                     }
                                 }
+                            } label: {
+                                Label(session.appLanguage.shortTitle(isChinese: l10n.isChinese), systemImage: "globe")
+                                    .font(.caption)
                             }
-                        } label: {
-                            Label(session.appLanguage.shortTitle(isChinese: l10n.isChinese), systemImage: "globe")
-                                .font(.caption)
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .focusEffectDisabled()
-                        .help(l10n.languageTooltip)
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .focusEffectDisabled()
+                            .help(l10n.languageTooltip)
 
-                        Text(session.statusMessage)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.trailing)
+                            Text(session.statusMessage)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.trailing)
+                        }
                     }
-                }
 
-                GroupBox(l10n.groupTarget) {
-                    HStack(spacing: 12) {
-                        TextField(l10n.hostPlaceholder, text: $session.hostAddress)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(maxWidth: .infinity)
-                            .disabled(session.isConnecting)
-                            .onSubmit {
-                                session.connect()
-                            }
-
-                        Button(session.isConnecting ? l10n.connectingButton : l10n.connectButton) {
-                            session.connect()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .disabled(session.isConnecting || session.hostAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                GroupBox(l10n.groupQuality) {
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(spacing: 16) {
-                            Text(l10n.labelResolution)
-                                .frame(width: labelWidth, alignment: .leading)
-                            Picker("", selection: $session.resolutionPreset) {
-                                ForEach(ResolutionPreset.allCases) { preset in
-                                    Text(preset.displayName(l10n: l10n)).tag(preset)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(width: controlWidth)
-                        }
-
-                        if session.resolutionPreset == .custom {
+                    GroupBox(l10n.groupTarget) {
+                        VStack(alignment: .leading, spacing: 12) {
                             HStack(spacing: 16) {
-                                Text(l10n.labelCustomSize)
+                                Text(l10n.labelDeviceName)
                                     .frame(width: labelWidth, alignment: .leading)
-                                HStack(spacing: 8) {
-                                    TextField(l10n.placeholderWidth, value: $session.customWidth, format: .number)
+                                TextField(l10n.deviceNamePlaceholder, text: $session.deviceName)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(maxWidth: .infinity)
+                                    .disabled(session.isConnecting)
+                            }
+
+                            HStack(spacing: 16) {
+                                Text(l10n.labelHostAddress)
+                                    .frame(width: labelWidth, alignment: .leading)
+                                HStack(spacing: 12) {
+                                    TextField(l10n.hostPlaceholder, text: $session.hostAddress)
                                         .textFieldStyle(.roundedBorder)
-                                        .frame(width: 100)
-                                    Text("×")
-                                        .foregroundStyle(.secondary)
-                                    TextField(l10n.placeholderHeight, value: $session.customHeight, format: .number)
-                                        .textFieldStyle(.roundedBorder)
-                                        .frame(width: 100)
-                                    Spacer(minLength: 0)
+                                        .frame(maxWidth: .infinity)
+                                        .disabled(session.isConnecting)
+                                        .onSubmit {
+                                            session.connect()
+                                        }
+
+                                    Button(session.isConnecting ? l10n.connectingButton : l10n.connectButton) {
+                                        session.connect()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.large)
+                                    .disabled(session.isConnecting || session.hostAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                                 }
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    GroupBox(l10n.groupQuality) {
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack(spacing: 16) {
+                                Text(l10n.labelResolution)
+                                    .frame(width: labelWidth, alignment: .leading)
+                                Picker("", selection: $session.resolutionPreset) {
+                                    ForEach(ResolutionPreset.allCases) { preset in
+                                        Text(preset.displayName(l10n: l10n)).tag(preset)
+                                    }
+                                }
+                                .labelsHidden()
                                 .frame(width: controlWidth)
                             }
-                        }
 
-                        HStack(spacing: 16) {
-                            Text(l10n.labelFec)
-                                .frame(width: labelWidth, alignment: .leading)
-                            Picker("", selection: $session.fecPercent) {
-                                Text(l10n.fecOff).tag(0)
-                                Text(l10n.fecLight).tag(10)
-                                Text(l10n.fecMedium).tag(15)
-                                Text(l10n.fecStrong).tag(20)
-                            }
-                            .labelsHidden()
-                            .frame(width: controlWidth)
-                        }
-
-                        HStack(spacing: 16) {
-                            Text(l10n.labelTargetFps)
-                                .frame(width: labelWidth, alignment: .leading)
-                            Picker("", selection: $session.targetFps) {
-                                Text("30 Hz").tag(30)
-                                Text("60 Hz").tag(60)
-                                Text("90 Hz").tag(90)
-                                Text("120 Hz").tag(120)
-                                Text("144 Hz").tag(144)
-                            }
-                            .labelsHidden()
-                            .pickerStyle(.segmented)
-                            .frame(width: controlWidth)
-                        }
-
-                        Divider()
-                            .opacity(0.4)
-
-                        HStack(spacing: 16) {
-                            Text(l10n.labelTargetBitrate)
-                                .frame(width: labelWidth, alignment: .leading)
-                            HStack(spacing: 8) {
-                                Slider(value: $session.bitrateMbps, in: 20...300, step: 10)
-                                    .frame(width: sliderWidth)
-                                Text("\(Int(session.bitrateMbps)) Mbps")
-                                    .monospacedDigit()
-                                    .frame(width: valueWidth, alignment: .trailing)
-                            }
-                            .frame(width: controlWidth, alignment: .leading)
-                        }
-
-                        HStack(spacing: 16) {
-                            Text(l10n.labelBrightness)
-                                .frame(width: labelWidth, alignment: .leading)
-                            HStack(spacing: 8) {
-                                Slider(value: $session.brightnessScale, in: 0.7...1.5, step: 0.05)
-                                    .frame(width: sliderWidth)
-                                    .onChange(of: session.brightnessScale) { _, newVal in
-                                        session.metalView.updateColorCalibration(
-                                            sdrWhiteNits: Float(session.hostSdrWhiteNits),
-                                            brightnessScale: Float(newVal)
-                                        )
+                            if session.resolutionPreset == .custom {
+                                HStack(spacing: 16) {
+                                    Text(l10n.labelCustomSize)
+                                        .frame(width: labelWidth, alignment: .leading)
+                                    HStack(spacing: 8) {
+                                        TextField(l10n.placeholderWidth, value: $session.customWidth, format: .number)
+                                            .textFieldStyle(.roundedBorder)
+                                            .frame(width: 100)
+                                        Text("×")
+                                            .foregroundStyle(.secondary)
+                                        TextField(l10n.placeholderHeight, value: $session.customHeight, format: .number)
+                                            .textFieldStyle(.roundedBorder)
+                                            .frame(width: 100)
+                                        Spacer(minLength: 0)
                                     }
-                                Text(String(format: "%.2fx", session.brightnessScale))
-                                    .monospacedDigit()
-                                    .frame(width: valueWidth, alignment: .trailing)
+                                    .frame(width: controlWidth)
+                                }
                             }
-                            .frame(width: controlWidth, alignment: .leading)
-                            .help(l10n.brightnessTooltip)
+
+                            HStack(spacing: 16) {
+                                Text(l10n.labelFec)
+                                    .frame(width: labelWidth, alignment: .leading)
+                                Picker("", selection: $session.fecPercent) {
+                                    Text(l10n.fecOff).tag(0)
+                                    Text(l10n.fecLight).tag(10)
+                                    Text(l10n.fecMedium).tag(15)
+                                    Text(l10n.fecStrong).tag(20)
+                                }
+                                .labelsHidden()
+                                .frame(width: controlWidth)
+                            }
+
+                            HStack(spacing: 16) {
+                                Text(l10n.labelTargetFps)
+                                    .frame(width: labelWidth, alignment: .leading)
+                                Picker("", selection: $session.targetFps) {
+                                    Text("30 Hz").tag(30)
+                                    Text("60 Hz").tag(60)
+                                    Text("90 Hz").tag(90)
+                                    Text("120 Hz").tag(120)
+                                    Text("144 Hz").tag(144)
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                                .frame(width: controlWidth)
+                            }
+
+                            Divider()
+                                .opacity(0.4)
+
+                            HStack(spacing: 16) {
+                                Text(l10n.labelTargetBitrate)
+                                    .frame(width: labelWidth, alignment: .leading)
+                                HStack(spacing: 8) {
+                                    Slider(value: $session.bitrateMbps, in: 20...300, step: 10)
+                                        .frame(width: sliderWidth)
+                                    Text("\(Int(session.bitrateMbps)) Mbps")
+                                        .monospacedDigit()
+                                        .frame(width: valueWidth, alignment: .trailing)
+                                }
+                                .frame(width: controlWidth, alignment: .leading)
+                            }
+
+                            HStack(spacing: 16) {
+                                Text(l10n.labelBrightness)
+                                    .frame(width: labelWidth, alignment: .leading)
+                                HStack(spacing: 8) {
+                                    Slider(value: $session.brightnessScale, in: 0.7...1.5, step: 0.05)
+                                        .frame(width: sliderWidth)
+                                        .onChange(of: session.brightnessScale) { _, newVal in
+                                            session.metalView.updateColorCalibration(
+                                                sdrWhiteNits: Float(session.hostSdrWhiteNits),
+                                                brightnessScale: Float(newVal)
+                                            )
+                                        }
+                                    Text(String(format: "%.2fx", session.brightnessScale))
+                                        .monospacedDigit()
+                                        .frame(width: valueWidth, alignment: .trailing)
+                                }
+                                .frame(width: controlWidth, alignment: .leading)
+                                .help(l10n.brightnessTooltip)
+                            }
                         }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    GroupBox(l10n.groupPeripherals) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Toggle(l10n.toggleHdr, isOn: $session.hdrEnabled)
+                            Toggle(l10n.toggleVirtualDisplay, isOn: $session.useVirtualDisplay)
+                            Toggle(l10n.toggleKeepVirtualDisplayOnDisconnect, isOn: $session.keepVirtualDisplayOnDisconnect)
+                                .disabled(!session.useVirtualDisplay)
+                            Toggle(l10n.toggleLocalCursor, isOn: $session.localCursorEnabled)
+                            Toggle(l10n.toggleGamepad, isOn: $session.gamepadEnabled)
+                            Toggle(l10n.toggleSwapCmdCtrl, isOn: $session.swapCommandToCtrl)
+                            Toggle(l10n.toggleShowHud, isOn: $session.showStatsHud)
+
+                            if !session.gamepadManager.connectedControllerNames.isEmpty {
+                                Text(l10n.detectedControllers(session.gamepadManager.connectedControllerNames.joined(separator: ", ")))
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
-
-                GroupBox(l10n.groupPeripherals) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Toggle(l10n.toggleHdr, isOn: $session.hdrEnabled)
-                        Toggle(l10n.toggleVirtualDisplay, isOn: $session.useVirtualDisplay)
-                        Toggle(l10n.toggleKeepVirtualDisplayOnDisconnect, isOn: $session.keepVirtualDisplayOnDisconnect)
-                            .disabled(!session.useVirtualDisplay)
-                        Toggle(l10n.toggleLocalCursor, isOn: $session.localCursorEnabled)
-                        Toggle(l10n.toggleGamepad, isOn: $session.gamepadEnabled)
-                        Toggle(l10n.toggleSwapCmdCtrl, isOn: $session.swapCommandToCtrl)
-                        Toggle(l10n.toggleShowHud, isOn: $session.showStatsHud)
-
-                        if !session.gamepadManager.connectedControllerNames.isEmpty {
-                            Text(l10n.detectedControllers(session.gamepadManager.connectedControllerNames.joined(separator: ", ")))
-                                .font(.caption)
-                                .foregroundStyle(.green)
-                        }
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(24)
+                .frame(maxWidth: 660)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .onAppear {
+            DispatchQueue.main.async {
+                appDelegate.clearTextFocus()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                if !session.isConnected {
+                    appDelegate.clearTextFocus()
                 }
             }
-            .padding(24)
-            .frame(maxWidth: 660)
-            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var deviceSidebar: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text(l10n.sidebarDevices)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    appDelegate.clearTextFocus()
+                    session.addDevice()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .focusEffectDisabled()
+                .disabled(session.isConnecting)
+                .help(l10n.addDeviceTooltip)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+
+            Divider()
+                .opacity(0.5)
+
+            ScrollView {
+                LazyVStack(spacing: 4) {
+                    ForEach(session.devices) { device in
+                        deviceRow(device)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 8)
+            }
+
+            Divider()
+                .opacity(0.5)
+
+            HStack(spacing: 10) {
+                Button {
+                    appDelegate.clearTextFocus()
+                    session.duplicateDevice(id: session.selectedDeviceId)
+                } label: {
+                    Image(systemName: "square.on.square")
+                        .font(.system(size: 12))
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .focusEffectDisabled()
+                .disabled(session.isConnecting || session.selectedDevice == nil)
+                .help(l10n.duplicateDeviceTooltip)
+
+                Button {
+                    appDelegate.clearTextFocus()
+                    if let selected = session.selectedDevice {
+                        appDelegate.confirmDeleteDevice(selected)
+                    }
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 12))
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .focusEffectDisabled()
+                .disabled(session.isConnecting || session.devices.count <= 1 || session.selectedDevice == nil)
+                .help(l10n.deleteDeviceTooltip)
+
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .frame(width: 236)
+        .frame(maxHeight: .infinity)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.45))
+    }
+
+    private func deviceRow(_ device: DeviceProfile) -> some View {
+        let isSelected = (device.id == session.selectedDeviceId)
+
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 12))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                Text(device.displayTitle(l10n: l10n))
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+
+            if !device.trimmedName.isEmpty {
+                Text(device.trimmedHost.isEmpty ? l10n.deviceNoAddress : device.trimmedHost)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.leading, 18)
+            } else if !device.lastGpuName.isEmpty {
+                Text(device.lastGpuName)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.leading, 18)
+            }
+
+            Text(device.modeSummary)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary.opacity(0.85))
+                .lineLimit(1)
+                .padding(.leading, 18)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(isSelected ? Color.accentColor.opacity(0.42) : Color.clear, lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            appDelegate.clearTextFocus()
+            session.selectDevice(id: device.id)
+        }
+        .simultaneousGesture(
+            TapGesture(count: 2).onEnded {
+                appDelegate.clearTextFocus()
+                session.connectDevice(id: device.id)
+            }
+        )
+        .contextMenu {
+            Button(l10n.deviceContextConnect) {
+                appDelegate.clearTextFocus()
+                session.connectDevice(id: device.id)
+            }
+            .disabled(session.isConnecting || device.trimmedHost.isEmpty)
+
+            Divider()
+
+            Button(l10n.deviceContextDuplicate) {
+                appDelegate.clearTextFocus()
+                session.duplicateDevice(id: device.id)
+            }
+            .disabled(session.isConnecting)
+
+            Button(l10n.deviceContextDelete, role: .destructive) {
+                appDelegate.clearTextFocus()
+                appDelegate.confirmDeleteDevice(device)
+            }
+            .disabled(session.isConnecting || session.devices.count <= 1)
         }
     }
 }

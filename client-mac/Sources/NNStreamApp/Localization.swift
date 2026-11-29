@@ -83,6 +83,20 @@ struct L10n {
     }
 
     // Connection group
+    var sidebarDevices: String { t("设备", "Devices") }
+    var addDeviceTooltip: String { t("添加设备", "Add Device") }
+    var duplicateDeviceTooltip: String { t("复制当前设备配置", "Duplicate Selected Device") }
+    var deleteDeviceTooltip: String { t("删除当前设备", "Delete Selected Device") }
+    var deviceUntitled: String { t("未命名设备", "Untitled Device") }
+    var deviceNoAddress: String { t("未填写地址", "No address") }
+    var deviceCopySuffix: String { t("副本", "Copy") }
+    var labelDeviceName: String { t("设备名称", "Device Name") }
+    var labelHostAddress: String { t("主机地址", "Host Address") }
+    var deviceNamePlaceholder: String { t("备注名，如 主力台式机（可选）", "Nickname, e.g. Gaming PC (optional)") }
+    var deviceContextConnect: String { t("连接此设备", "Connect") }
+    var deviceContextDuplicate: String { t("复制配置", "Duplicate") }
+    var deviceContextDelete: String { t("删除设备", "Delete") }
+
     var groupTarget: String { t("连接目标", "Connection Target") }
     var hostPlaceholder: String { t("Windows 局域网 IP (如 192.168.1.100)", "Windows LAN IP (e.g. 192.168.1.100)") }
     var connectButton: String { t("连接并启动串流", "Connect & Stream") }
@@ -192,5 +206,13 @@ struct L10n {
           "Also disables the virtual display.")
     }
     var alertQuitConfirm: String { t("退出", "Quit") }
+    func alertDeleteDeviceTitle(_ name: String) -> String {
+        isChinese ? "删除「\(name)」？" : "Delete \"\(name)\"?"
+    }
+    var alertDeleteDeviceMessage: String {
+        t("将移除该设备的已保存配置。",
+          "Removes this device's saved settings.")
+    }
+    var alertDeleteConfirm: String { t("删除", "Delete") }
     var alertCancel: String { t("取消", "Cancel") }
 }
