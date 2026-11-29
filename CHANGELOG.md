@@ -4,6 +4,17 @@
 
 All notable changes to `nnStream` are documented in this file.
 
+## [0.2.2] - 2026-11-29
+
+### Added & Improved
+- **Windows 10 Virtual Display Support**: Bundled `ZakoVDD v0.15.10` (`win10` branch) alongside Win11 `v0.18.2`, auto-selecting by OS build (`< 22000`), purging incompatible `99.x`/`100.x` packages on Win10 upgrades, and deduplicating `Root\ZakoVDD` devices.
+- **Instant Display Restore & Quit Safeguards**: Disconnect now restores the original Windows display topology immediately by default; 5-minute warm standby is now an opt-in macOS toggle. Merged virtual display controls into a single switch, and `⌘Q` now prompts before disconnecting while forcing immediate virtual display teardown (including during warm standby).
+- **Packet-Loss Self-Healing & Smooth UDP Pacing**: Added whole-frame gap detection and awaiting-IDR gating in `VideoDepacketizer`, throttled dual UDP+TCP IDR feedback, VideoToolbox `-12909` self-healing & session recovery, host `send_queue` IDR trigger with 150ms cooldown, and smoother large-frame UDP pacing (50% frame budget, 2.5x bitrate cap).
+- **Pinnable Stats Overlay & Real-Time Loss Metrics**: Replaced P95/cursor cells with unified 2-second rolling **Packet Loss (%)** and **FEC / Drops** counters, and converted the in-window stats popover into a pinnable floating card.
+
+### Fixed
+- **Multi-Monitor Capture & Cursor Mapping**: Preferred the `(0,0)` primary output in DXGI capture when no target GDI device is specified, mapped `SendInput` absolute mouse coordinates to the captured display's desktop rect via `MOUSEEVENTF_VIRTUALDESK`, and destroyed newly created ZakoVDD monitors immediately if exclusive switch fails.
+
 ## [0.2.1] - 2026-11-28
 
 ### Fixed & Changed

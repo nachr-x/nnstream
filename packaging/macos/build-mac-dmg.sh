@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_VERSION="${APP_VERSION:-0.2.1}"
+APP_VERSION="${APP_VERSION:-0.2.2}"
 APP_BUILD="${APP_BUILD:-1}"
 SKIP_BUILD=0
 NO_FINDER_LAYOUT=0
@@ -35,7 +35,7 @@ while [ $# -gt 0 ]; do
 Usage: packaging/macos/build-mac-dmg.sh [options]
 
 Options:
-  --version <ver>       Version string for Info.plist and DMG filename (default: 0.2.1)
+  --version <ver>       Version string for Info.plist and DMG filename (default: 0.2.2)
   --build-number <num>  CFBundleVersion (default: 1)
   --skip-build          Reuse existing dist/nnStream.app without rebuilding Swift targets
   --no-finder-layout    Skip Finder AppleScript window layout styling

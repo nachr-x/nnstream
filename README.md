@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-0EA5E9?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+ Apple Silicon" />
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-3B82F6?style=flat-square" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Encoders-AMD%20%7C%20Intel%20%7C%20NVIDIA-8B5CF6?style=flat-square" alt="AMD / Intel / NVIDIA" />
-  <a href="https://github.com/nachr-x/nnstream/releases/latest"><img src="https://img.shields.io/badge/Release-v0.2.1-D946EF?style=flat-square" alt="Release v0.2.1" /></a>
+  <a href="https://github.com/nachr-x/nnstream/releases/latest"><img src="https://img.shields.io/badge/Release-v0.2.2-D946EF?style=flat-square" alt="Release v0.2.2" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-10B981?style=flat-square" alt="License GPL-3.0" /></a>
 </p>
 
