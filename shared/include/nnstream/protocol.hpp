@@ -18,6 +18,7 @@ inline constexpr uint32_t kMaxClipboardTextBytes = 1024u * 1024u; // 1 MB UTF-8 
 enum CapabilityFlags : uint32_t {
     kCapNone = 0,
     kCapClipboardText = 1u << 0,
+    kCapPowerControl = 1u << 1,
 };
 
 enum class CodecType : uint8_t {
@@ -37,6 +38,8 @@ enum class ControlMsgType : uint16_t {
     ServerError = 9,
     DisplayColorInfo = 10,
     ClipboardText = 11,
+    PowerAction = 12,
+    PowerActionAck = 13,
 };
 
 enum class UdpPacketType : uint8_t {
@@ -80,6 +83,16 @@ enum StreamConfigFlags : uint32_t {
 enum ControlHeaderFlags : uint16_t {
     kControlFlagNone = 0,
     kControlFlagForceRestoreDisplay = 1u << 0, // For StopStream: immediately destroy virtual display & restore original topology
+};
+
+enum class PowerActionType : uint8_t {
+    Shutdown = 1,
+    Restart = 2,
+};
+
+enum PowerActionFlags : uint8_t {
+    kPowerFlagNone = 0,
+    kPowerFlagForce = 1u << 0,
 };
 
 enum MouseButtonId : uint8_t {
@@ -348,6 +361,26 @@ struct
     uint8_t reserved[3]{};
 };
 
+struct
+#if !defined(_MSC_VER)
+    __attribute__((packed))
+#endif
+    PowerActionRequest {
+    uint8_t action = static_cast<uint8_t>(PowerActionType::Shutdown);
+    uint8_t flags = kPowerFlagForce;
+    uint16_t reserved = 0;
+};
+
+struct
+#if !defined(_MSC_VER)
+    __attribute__((packed))
+#endif
+    PowerActionResponse {
+    uint8_t accepted = 0;
+    uint8_t reserved[3]{};
+    uint32_t error_code = 0;
+};
+
 NN_PACKED_END
 
 static_assert(sizeof(ControlHeader) == 12);
@@ -368,6 +401,8 @@ static_assert(sizeof(KeyEventPacket) == 12);
 static_assert(sizeof(GamepadStatePacket) == 18);
 static_assert(sizeof(PingPacket) == 20);
 static_assert(sizeof(VideoFeedbackPacket) == 12);
+static_assert(sizeof(PowerActionRequest) == 4);
+static_assert(sizeof(PowerActionResponse) == 8);
 
 static_assert(sizeof(UdpHeader) + sizeof(VideoPacketHeader) + kVideoShardPayloadSize <= kMaxUdpDatagramSize);
 

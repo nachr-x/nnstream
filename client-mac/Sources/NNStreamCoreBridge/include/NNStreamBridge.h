@@ -43,6 +43,11 @@ typedef NS_ENUM(NSInteger, NNHostProbeStatus) {
     NNHostProbeStatusServiceReady = 2,
 };
 
+typedef NS_ENUM(uint8_t, NNPowerAction) {
+    NNPowerActionShutdown = 1,
+    NNPowerActionRestart = 2,
+};
+
 typedef void (^NNVideoFrameHandler)(uint32_t frameId,
                                     NSData *annexBData,
                                     uint64_t captureTsUs,
@@ -103,6 +108,12 @@ typedef void (^NNDisconnectHandler)(NSString *reason);
 + (BOOL)sendForceRestoreDisplayToHost:(NSString *)host
                           controlPort:(uint16_t)controlPort
                             timeoutMs:(int)timeoutMs;
++ (BOOL)sendPowerAction:(NNPowerAction)action
+                 toHost:(NSString *)host
+            controlPort:(uint16_t)controlPort
+                  force:(BOOL)force
+              timeoutMs:(int)timeoutMs
+                  error:(NSError * _Nullable * _Nullable)outError;
 
 + (nullable NSString *)lookupArpMacForHost:(NSString *)host;
 + (BOOL)sendWakeOnLanToMac:(NSString *)macAddress

@@ -34,6 +34,12 @@ public:
     // and applies width x height @ fps.
     bool ApplyStreamDisplay(const DisplayModeRequest& req, std::string& out_error);
 
+    // Checks whether the virtual display is still the sole (0,0) primary display.
+    // If Windows reset topology (e.g. on WTS_SESSION_LOGON from Lock Screen), re-applies
+    // exclusive virtual display without overwriting the saved original physical topology.
+    // Returns true if a topology re-switch was performed.
+    bool EnsureExclusiveVirtualDisplayActive(const DisplayModeRequest& req, std::string& out_error);
+
     // Restores the saved display topology captured before ApplyStreamDisplay.
     void RestoreOriginalTopology();
 
@@ -50,6 +56,7 @@ public:
     uint32_t QueryActivePrimaryRefreshHz() const;
 
 private:
+    bool ApplyStreamDisplayLocked(const DisplayModeRequest& req, bool is_reassert, std::string& out_error);
     bool SaveCurrentTopology();
     bool HasAvailableZakoTarget() const;
     bool IsVirtualDisplaySolePrimary(std::wstring& out_gdi_name, std::string& out_friendly_name) const;
@@ -66,6 +73,7 @@ private:
     mutable std::mutex mutex_;
     bool has_saved_topology_ = false;
     bool created_zako_monitor_ = false;
+    uint64_t last_destroy_ms_ = 0;
     std::vector<DISPLAYCONFIG_PATH_INFO> saved_paths_;
     std::vector<DISPLAYCONFIG_MODE_INFO> saved_modes_;
     std::wstring active_primary_device_;

@@ -412,6 +412,21 @@ void NetServer::HandleTcpClient(SOCKET client_sock, const sockaddr_in& client_ad
                 }
                 break;
             }
+            case nn::proto::ControlMsgType::PowerAction: {
+                if (payload.size() == sizeof(nn::proto::PowerActionRequest)) {
+                    nn::proto::PowerActionRequest req{};
+                    std::memcpy(&req, payload.data(), sizeof(req));
+                    nn::proto::PowerActionResponse resp{};
+                    if (callbacks_.on_power_action) {
+                        resp = callbacks_.on_power_action(req);
+                    } else {
+                        resp.accepted = 0;
+                        resp.error_code = ERROR_NOT_SUPPORTED;
+                    }
+                    SendControlMessage(nn::proto::ControlMsgType::PowerActionAck, &resp, sizeof(resp));
+                }
+                break;
+            }
             default:
                 break;
         }

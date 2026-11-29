@@ -895,6 +895,199 @@ static NSString *LocText(NSString *zh, NSString *en) {
     return sent ? YES : NO;
 }
 
++ (BOOL)sendPowerAction:(NNPowerAction)action
+                 toHost:(NSString *)host
+            controlPort:(uint16_t)controlPort
+                  force:(BOOL)force
+              timeoutMs:(int)timeoutMs
+                  error:(NSError **)outError {
+    auto setErr = [&](NSInteger code, NSString *msg) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"nnStream"
+                                            code:code
+                                        userInfo:@{NSLocalizedDescriptionKey: msg}];
+        }
+    };
+
+    if (action != NNPowerActionShutdown && action != NNPowerActionRestart) {
+        setErr(1, LocText(@"不支持的电源操作", @"Unsupported power action"));
+        return NO;
+    }
+    const bool isRestart = (action == NNPowerActionRestart);
+
+    const char *hostStr = [host UTF8String];
+    if (!hostStr || hostStr[0] == '\0') {
+        setErr(1, LocText(@"主机 IP 地址为空", @"Host IP address is empty"));
+        return NO;
+    }
+
+    sockaddr_in tcpAddr{};
+    if (!ResolveIpv4Address(hostStr, controlPort, tcpAddr)) {
+        setErr(2, LocText(@"无法解析主机地址", @"Unable to resolve host address"));
+        return NO;
+    }
+
+    const int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) {
+        setErr(3, LocText(@"创建 TCP Socket 失败", @"Failed to create TCP socket"));
+        return NO;
+    }
+
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+
+    const int effectiveTimeoutMs = (timeoutMs > 0) ? timeoutMs : 2500;
+    timeval tv{};
+    tv.tv_sec = effectiveTimeoutMs / 1000;
+    tv.tv_usec = (effectiveTimeoutMs % 1000) * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    int connectErr = 0;
+    if (!ConnectTcpWithTimeout(fd, tcpAddr, effectiveTimeoutMs, connectErr)) {
+        close(fd);
+        NSString *hint = nil;
+        if (connectErr == EHOSTUNREACH || connectErr == EPERM) {
+            hint = LocText(@"（macOS 拦截了局域网访问：请在 系统设置 → 隐私与安全性 → 本地网络 中允许 nnStream）",
+                           @"(Blocked by macOS Local Network privacy: allow nnStream in System Settings → Privacy & Security → Local Network)");
+        } else if (connectErr == ETIMEDOUT) {
+            hint = LocText(@"（连接超时：请确认主机在线且网络可达）",
+                           @"(Connection timed out: verify the host is online and reachable)");
+        } else {
+            hint = LocText(@"（请确认 Windows 宿主已启动且端口已放行）",
+                           @"(Make sure nnStream Host is running on Windows and TCP 48990 is allowed)");
+        }
+        NSString *fmt = LocText(@"连接 %@:%u 失败 [%d: %s] %@", @"Failed to connect to %@:%u [%d: %s] %@");
+        setErr(4, [NSString stringWithFormat:fmt, host, controlPort, connectErr, strerror(connectErr), hint]);
+        return NO;
+    }
+
+    // 1. Handshake: ClientHello -> ServerHello to check host capability and reachability.
+    nn::proto::ClientHello hello{};
+    hello.protocol_version = nn::proto::kProtocolVersion;
+    hello.client_udp_port = nn::proto::kDefaultMediaPort;
+    hello.capabilities = nn::proto::kCapPowerControl;
+    std::snprintf(hello.client_name, sizeof(hello.client_name), "nnStream-macOS");
+
+    nn::proto::ControlHeader helloHdr{};
+    helloHdr.magic = nn::proto::kMagic;
+    helloHdr.msg_type = static_cast<uint16_t>(nn::proto::ControlMsgType::ClientHello);
+    helloHdr.payload_len = sizeof(hello);
+
+    errno = 0;
+    if (!SendAllFd(fd, &helloHdr, sizeof(helloHdr)) || !SendAllFd(fd, &hello, sizeof(hello))) {
+        const int sendErr = errno;
+        close(fd);
+        NSString *fmt = LocText(@"发送握手请求失败 [%d: %s]", @"Failed to send handshake request [%d: %s]");
+        setErr(5, [NSString stringWithFormat:fmt, sendErr, strerror(sendErr)]);
+        return NO;
+    }
+
+    nn::proto::ControlHeader respHdr{};
+    nn::proto::ServerHello srvHello{};
+    errno = 0;
+    const bool gotHdr = RecvAllFd(fd, &respHdr, sizeof(respHdr));
+    const int hdrErr = errno;
+    const bool validHdr = gotHdr &&
+                          respHdr.magic == nn::proto::kMagic &&
+                          respHdr.msg_type == static_cast<uint16_t>(nn::proto::ControlMsgType::ServerHello) &&
+                          respHdr.payload_len == sizeof(srvHello);
+    errno = 0;
+    const bool gotBody = validHdr && RecvAllFd(fd, &srvHello, sizeof(srvHello));
+    const int bodyErr = errno;
+    if (!gotBody) {
+        const int recvErr = !gotHdr ? hdrErr : (!validHdr ? 0 : bodyErr);
+        close(fd);
+        if (recvErr == EAGAIN || recvErr == EWOULDBLOCK || recvErr == ETIMEDOUT) {
+            setErr(5, LocText(@"主机当前正忙（可能正在被其他设备串流）或未响应握手请求",
+                              @"Host is currently busy (another stream may be active) or did not respond"));
+        } else if (gotHdr && !validHdr) {
+            setErr(5, LocText(@"握手失败：服务端协议版本不匹配", @"Handshake failed: host protocol version mismatch"));
+        } else {
+            setErr(5, LocText(@"握手失败：目标主机已关闭连接", @"Handshake failed: host closed connection"));
+        }
+        return NO;
+    }
+
+    if ((srvHello.capabilities & nn::proto::kCapPowerControl) == 0) {
+        close(fd);
+        setErr(6, isRestart
+                      ? LocText(@"主机端版本过旧，不支持远程重启，请先更新 Windows 端 nnStream",
+                                @"Host version does not support remote restart. Please update nnStream on Windows.")
+                      : LocText(@"主机端版本过旧，不支持远程关机，请先更新 Windows 端 nnStream",
+                                @"Host version does not support remote shutdown. Please update nnStream on Windows."));
+        return NO;
+    }
+
+    // Allow up to 5s for the host to restore any warm virtual display topology before replying.
+    timeval ackTv{};
+    ackTv.tv_sec = 5;
+    ackTv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &ackTv, sizeof(ackTv));
+
+    nn::proto::PowerActionRequest req{};
+    req.action = isRestart ? static_cast<uint8_t>(nn::proto::PowerActionType::Restart)
+                           : static_cast<uint8_t>(nn::proto::PowerActionType::Shutdown);
+    req.flags = force ? nn::proto::kPowerFlagForce : nn::proto::kPowerFlagNone;
+
+    nn::proto::ControlHeader actHdr{};
+    actHdr.magic = nn::proto::kMagic;
+    actHdr.msg_type = static_cast<uint16_t>(nn::proto::ControlMsgType::PowerAction);
+    actHdr.payload_len = sizeof(req);
+
+    errno = 0;
+    if (!SendAllFd(fd, &actHdr, sizeof(actHdr)) || !SendAllFd(fd, &req, sizeof(req))) {
+        const int sendErr = errno;
+        close(fd);
+        NSString *fmt = isRestart
+                            ? LocText(@"发送重启指令失败 [%d: %s]", @"Failed to send restart command [%d: %s]")
+                            : LocText(@"发送关机指令失败 [%d: %s]", @"Failed to send shutdown command [%d: %s]");
+        setErr(7, [NSString stringWithFormat:fmt, sendErr, strerror(sendErr)]);
+        return NO;
+    }
+
+    nn::proto::ControlHeader ackHdr{};
+    nn::proto::PowerActionResponse ackResp{};
+    errno = 0;
+    const bool gotAckHdr = RecvAllFd(fd, &ackHdr, sizeof(ackHdr));
+    const int ackHdrErr = errno;
+    const bool validAckHdr = gotAckHdr &&
+                             ackHdr.magic == nn::proto::kMagic &&
+                             ackHdr.msg_type == static_cast<uint16_t>(nn::proto::ControlMsgType::PowerActionAck) &&
+                             ackHdr.payload_len == sizeof(ackResp);
+    errno = 0;
+    const bool gotAckBody = validAckHdr && RecvAllFd(fd, &ackResp, sizeof(ackResp));
+    const int ackBodyErr = errno;
+    close(fd);
+
+    if (!gotAckBody) {
+        const int recvErr = !gotAckHdr ? ackHdrErr : (!validAckHdr ? 0 : ackBodyErr);
+        if (recvErr == EAGAIN || recvErr == EWOULDBLOCK || recvErr == ETIMEDOUT) {
+            setErr(8, isRestart
+                          ? LocText(@"等待主机重启确认超时", @"Timed out waiting for restart confirmation from host")
+                          : LocText(@"等待主机关机确认超时", @"Timed out waiting for shutdown confirmation from host"));
+        } else {
+            setErr(8, isRestart
+                          ? LocText(@"未收到主机重启确认回执", @"Did not receive restart acknowledgment from host")
+                          : LocText(@"未收到主机关机确认回执", @"Did not receive shutdown acknowledgment from host"));
+        }
+        return NO;
+    }
+
+    if (ackResp.accepted == 0) {
+        NSString *fmt = isRestart
+                            ? LocText(@"Windows 拒绝执行重启（错误码 %u）",
+                                      @"Windows failed to initiate restart (error %u)")
+                            : LocText(@"Windows 拒绝执行关机（错误码 %u）",
+                                      @"Windows failed to initiate shutdown (error %u)");
+        setErr(9, [NSString stringWithFormat:fmt, ackResp.error_code]);
+        return NO;
+    }
+
+    return YES;
+}
+
 + (nullable NSString *)lookupArpMacForHost:(NSString *)host {
     const char *hostStr = [host UTF8String];
     sockaddr_in targetAddr{};

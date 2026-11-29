@@ -101,12 +101,34 @@ struct L10n {
     }
     var deviceContextConnect: String { t("连接此设备", "Connect") }
     var deviceContextWake: String { t("唤醒此设备", "Wake Device") }
+    var deviceContextRestart: String { t("重启此设备", "Restart Device") }
+    var deviceContextShutdown: String { t("关闭此设备", "Shut Down Device") }
     var deviceContextDuplicate: String { t("复制配置", "Duplicate") }
     var deviceContextDelete: String { t("删除设备", "Delete") }
     var deviceStatusOnline: String { t("在线 · nnStream 就绪", "Online · nnStream ready") }
     var deviceStatusOffline: String { t("离线", "Offline") }
     var deviceStatusWaking: String { t("正在唤醒并检测上线…", "Waking and checking status...") }
+    var deviceStatusRestarting: String { t("正在发送重启指令…", "Sending restart command...") }
+    var deviceStatusShuttingDown: String { t("正在发送关机指令…", "Sending shutdown command...") }
     var deviceStatusWakeFailed: String { t("唤醒超时或失败", "Wake timed out or failed") }
+    func statusRestarting(_ name: String) -> String {
+        isChinese ? "正在向 \(name) 发送重启指令…" : "Sending restart command to \(name)..."
+    }
+    func statusRestartSent(_ name: String) -> String {
+        isChinese ? "已向 \(name) 发送重启指令" : "Restart command sent to \(name)"
+    }
+    func statusRestartFailed(_ name: String, _ reason: String) -> String {
+        isChinese ? "重启 \(name) 失败：\(reason)" : "Failed to restart \(name): \(reason)"
+    }
+    func statusShuttingDown(_ name: String) -> String {
+        isChinese ? "正在向 \(name) 发送关机指令…" : "Sending shutdown command to \(name)..."
+    }
+    func statusShutdownSent(_ name: String) -> String {
+        isChinese ? "已向 \(name) 发送关机指令" : "Shutdown command sent to \(name)"
+    }
+    func statusShutdownFailed(_ name: String, _ reason: String) -> String {
+        isChinese ? "关闭 \(name) 失败：\(reason)" : "Failed to shut down \(name): \(reason)"
+    }
 
     var groupTarget: String { t("连接目标", "Connection Target") }
     var hostPlaceholder: String { t("Windows 局域网 IP (如 192.168.1.100)", "Windows LAN IP (e.g. 192.168.1.100)") }
@@ -261,4 +283,26 @@ struct L10n {
     }
     var alertDeleteConfirm: String { t("删除", "Delete") }
     var alertCancel: String { t("取消", "Cancel") }
+
+    func alertRestartDeviceTitle(_ name: String) -> String {
+        isChinese ? "强制重启「\(name)」？" : "Force Restart \"\(name)\"?"
+    }
+    func alertRestartDeviceMessage(_ host: String) -> String {
+        isChinese
+            ? "目标主机：\(host)\n将强制关闭所有运行中的程序并重启，未保存的文档或进度将直接丢失，确定继续吗？"
+            : "Target host: \(host)\nThis will force-close all running applications and restart the PC. Any unsaved documents or progress will be lost."
+    }
+    var alertRestartConfirm: String { t("强制重启", "Restart") }
+    var alertRestartFailedTitle: String { t("远程重启失败", "Remote Restart Failed") }
+
+    func alertShutdownDeviceTitle(_ name: String) -> String {
+        isChinese ? "强制关闭「\(name)」？" : "Force Shut Down \"\(name)\"?"
+    }
+    func alertShutdownDeviceMessage(_ host: String) -> String {
+        isChinese
+            ? "目标主机：\(host)\n将强制关闭所有运行中的程序并关机，未保存的文档或进度将直接丢失，确定继续吗？"
+            : "Target host: \(host)\nThis will force-close all running applications and shut down the PC. Any unsaved documents or progress will be lost."
+    }
+    var alertShutdownConfirm: String { t("强制关机", "Shut Down") }
+    var alertShutdownFailedTitle: String { t("远程关机失败", "Remote Shutdown Failed") }
 }

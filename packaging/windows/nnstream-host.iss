@@ -104,13 +104,23 @@ var
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
+  QueryCode: Integer;
+  I: Integer;
 begin
   Result := '';
-  // Stop existing service and tray instances cleanly before replacing nnstream-host.exe.
+  // Stop existing service cleanly and wait for display topology restoration + DESTROYMONITOR
+  // before force-killing any lingering tray instances.
   Exec('sc.exe', 'stop nnStreamService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(600);
+  if (ResultCode <> 1060) and (ResultCode <> 1062) then begin
+    for I := 1 to 20 do begin
+      Sleep(250);
+      if Exec(ExpandConstant('{cmd}'), '/C sc.exe query nnStreamService | findstr /I "STOPPED"', '', SW_HIDE, ewWaitUntilTerminated, QueryCode) and (QueryCode = 0) then begin
+        break;
+      end;
+    end;
+  end;
   Exec('taskkill.exe', '/F /IM nnstream-host.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(400);
+  Sleep(300);
 end;
 
 function InitializeUninstall(): Boolean;

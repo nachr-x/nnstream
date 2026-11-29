@@ -26,6 +26,8 @@
 #include <thread>
 #include <vector>
 
+#include <windows.h>
+#include <reason.h>
 #include <avrt.h>
 #include <mmsystem.h>
 #include <shellapi.h>
@@ -93,7 +95,7 @@ public:
         nn::proto::ServerHello hello{};
         hello.protocol_version = nn::proto::kProtocolVersion;
         hello.server_udp_port = nn::proto::kDefaultMediaPort;
-        hello.capabilities = nn::proto::kCapClipboardText;
+        hello.capabilities = nn::proto::kCapClipboardText | nn::proto::kCapPowerControl;
         hello.has_virtual_display_driver = display_mgr_.HasVirtualDisplayDriver() ? 1 : 0;
         hello.has_vigem_driver = injector_->HasGamepadDriver() ? 1 : 0;
         std::snprintf(hello.gpu_name, sizeof(hello.gpu_name), "%s", detected_gpu_label.c_str());
@@ -127,6 +129,7 @@ public:
         };
         cbs.on_gamepad = [this](const auto& p) { injector_->InjectGamepad(p); };
         cbs.on_clipboard_text = [this](const std::string& text) { clipboard_sync_.ApplyRemoteText(text); };
+        cbs.on_power_action = [this](const nn::proto::PowerActionRequest& req) { return HandlePowerAction(req); };
 
         if (!clipboard_sync_.Start([this](const std::string& text) { server_.SendClipboardText(text); })) {
             std::cerr << "[Host] Warning: ClipboardSync listener failed to initialize; plain-text clipboard sync disabled.\n";
@@ -320,6 +323,77 @@ private:
         clipboard_sync_.SetEnabled(clip_enabled);
     }
 
+    nn::proto::PowerActionResponse HandlePowerAction(const nn::proto::PowerActionRequest& req) {
+        nn::proto::PowerActionResponse resp{};
+        const auto action = static_cast<nn::proto::PowerActionType>(req.action);
+        if (action != nn::proto::PowerActionType::Shutdown &&
+            action != nn::proto::PowerActionType::Restart) {
+            resp.accepted = 0;
+            resp.error_code = ERROR_NOT_SUPPORTED;
+            return resp;
+        }
+
+        // Restore physical display topology before initiating power action so Windows never persists a virtual-only layout.
+        StopStream(DisplayStopAction::ImmediateRestore);
+
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+            const DWORD err = GetLastError();
+            std::cerr << "[Host] OpenProcessToken for SE_SHUTDOWN_NAME failed: err=" << err << "\n";
+            resp.accepted = 0;
+            resp.error_code = err;
+            return resp;
+        }
+
+        TOKEN_PRIVILEGES tp{};
+        if (!LookupPrivilegeValueW(nullptr, SE_SHUTDOWN_NAME, &tp.Privileges[0].Luid)) {
+            const DWORD err = GetLastError();
+            CloseHandle(token);
+            std::cerr << "[Host] LookupPrivilegeValueW(SE_SHUTDOWN_NAME) failed: err=" << err << "\n";
+            resp.accepted = 0;
+            resp.error_code = err;
+            return resp;
+        }
+
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        const BOOL adj_ok = AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+        const DWORD adj_err = GetLastError();
+        CloseHandle(token);
+        if (!adj_ok || adj_err != ERROR_SUCCESS) {
+            const DWORD err = (adj_err != ERROR_SUCCESS) ? adj_err : ERROR_PRIVILEGE_NOT_HELD;
+            std::cerr << "[Host] AdjustTokenPrivileges(SE_SHUTDOWN_NAME) failed: err=" << err << "\n";
+            resp.accepted = 0;
+            resp.error_code = err;
+            return resp;
+        }
+
+        const bool is_restart = (action == nn::proto::PowerActionType::Restart);
+        const bool force = (req.flags & nn::proto::kPowerFlagForce) != 0;
+        // Omit SHUTDOWN_HYBRID on shutdown so Wake-on-LAN remains functional on full S5 power-off.
+        DWORD flags = is_restart ? SHUTDOWN_RESTART : SHUTDOWN_POWEROFF;
+        if (force) {
+            flags |= SHUTDOWN_FORCE_OTHERS | SHUTDOWN_FORCE_SELF;
+        }
+
+        const DWORD rc = InitiateShutdownW(nullptr,
+                                           nullptr,
+                                           1,
+                                           flags,
+                                           SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER | SHTDN_REASON_FLAG_PLANNED);
+        const char* action_name = is_restart ? "restart" : "shutdown";
+        if (rc == ERROR_SUCCESS) {
+            std::cout << "[Host] Remote " << action_name << " initiated (force=" << (force ? 1 : 0) << ")\n";
+            resp.accepted = 1;
+            resp.error_code = 0;
+        } else {
+            std::cerr << "[Host] InitiateShutdownW(" << action_name << ") failed: err=" << rc << "\n";
+            resp.accepted = 0;
+            resp.error_code = rc;
+        }
+        return resp;
+    }
+
     void StreamLoop() {
         DWORD task_idx = 0;
         HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
@@ -475,6 +549,7 @@ private:
 
         uint32_t frame_id = 1;
         uint64_t last_log_us = NowMicros();
+        uint64_t last_vdd_reassert_us = 0;
         uint64_t next_paced_frame_us = 0;
         const uint32_t timeout_ms = std::clamp<uint32_t>(1000 / std::max<uint16_t>(cfg.fps, 30), 4, 16);
 
@@ -501,7 +576,26 @@ private:
             if (!capture.AcquireFrame(timeout_ms, frame, need_reinit)) {
                 if (need_reinit) {
                     std::cout << "[Stream] DXGI access lost (desktop switch / UAC / mode change), reinitializing...\n";
-                    Sleep(100);
+                    Sleep(150);
+                    nn::win::SyncThreadToInputDesktop();
+                    if (want_vdd) {
+                        const uint64_t now_reinit_us = NowMicros();
+                        if (last_vdd_reassert_us == 0 || now_reinit_us >= last_vdd_reassert_us + 1500000ULL) {
+                            nn::win::DisplayModeRequest dreq{};
+                            dreq.width = cfg.width;
+                            dreq.height = cfg.height;
+                            dreq.fps = cfg.fps;
+                            dreq.exclusive_virtual_display = true;
+                            dreq.enable_hdr = want_hdr;
+                            std::string reassert_err;
+                            if (display_mgr_.EnsureExclusiveVirtualDisplayActive(dreq, reassert_err)) {
+                                last_vdd_reassert_us = NowMicros();
+                            } else if (!reassert_err.empty()) {
+                                last_vdd_reassert_us = NowMicros();
+                                std::cerr << "[Stream] DisplayManager reassert warning: " << reassert_err << "\n";
+                            }
+                        }
+                    }
                     next_paced_frame_us = 0;
                     init_pipeline();
                 }

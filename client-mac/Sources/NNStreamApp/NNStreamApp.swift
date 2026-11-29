@@ -1,4 +1,5 @@
 import AppKit
+import NNStreamCoreBridge
 import SwiftUI
 
 @MainActor
@@ -646,6 +647,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let finish: (NSApplication.ModalResponse) -> Void = { [weak session] response in
             if response == .alertFirstButtonReturn {
                 session?.deleteDevice(id: device.id)
+            }
+        }
+
+        if let win = resolveMainWindow(), win.attachedSheet == nil {
+            alert.beginSheetModal(for: win, completionHandler: finish)
+        } else {
+            finish(alert.runModal())
+        }
+    }
+
+    func confirmPowerAction(_ action: NNPowerAction, for device: DeviceProfile) {
+        guard let session = session,
+              !session.isConnecting,
+              !session.isConnected,
+              !isShowingCloseAlert,
+              !isShowingQuitAlert,
+              !device.trimmedHost.isEmpty,
+              session.devicePresence(for: device.id) == .online,
+              !session.hasPendingPowerAction(for: device.id) else {
+            return
+        }
+
+        let isRestart = (action == .restart)
+        let l10n = session.l10n
+        let displayTitle = device.displayTitle(l10n: l10n)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = isRestart
+            ? l10n.alertRestartDeviceTitle(displayTitle)
+            : l10n.alertShutdownDeviceTitle(displayTitle)
+        alert.informativeText = isRestart
+            ? l10n.alertRestartDeviceMessage(device.trimmedHost)
+            : l10n.alertShutdownDeviceMessage(device.trimmedHost)
+        let confirmBtn = alert.addButton(withTitle: isRestart ? l10n.alertRestartConfirm : l10n.alertShutdownConfirm)
+        confirmBtn.hasDestructiveAction = true
+        confirmBtn.keyEquivalent = ""
+        let cancelBtn = alert.addButton(withTitle: l10n.alertCancel)
+        cancelBtn.keyEquivalent = "\u{1b}"
+
+        let showFailureAlert: (String) -> Void = { [weak self, weak session] reason in
+            guard let self = self, let session = session else { return }
+            let errAlert = NSAlert()
+            errAlert.alertStyle = .warning
+            errAlert.messageText = isRestart
+                ? session.l10n.alertRestartFailedTitle
+                : session.l10n.alertShutdownFailedTitle
+            errAlert.informativeText = reason
+            errAlert.addButton(withTitle: "OK")
+            if let win = self.resolveMainWindow(), win.attachedSheet == nil {
+                errAlert.beginSheetModal(for: win, completionHandler: nil)
+            } else {
+                errAlert.runModal()
+            }
+        }
+
+        let finish: (NSApplication.ModalResponse) -> Void = { [weak session] response in
+            if response == .alertFirstButtonReturn {
+                session?.performPowerAction(action, for: device.id, onError: showFailureAlert)
             }
         }
 
@@ -1324,6 +1383,28 @@ struct ContentView: View {
             }
             .disabled(session.isConnecting || device.normalizedMacAddress == nil)
 
+            Button(l10n.deviceContextRestart, role: .destructive) {
+                appDelegate.clearTextFocus()
+                appDelegate.confirmPowerAction(.restart, for: device)
+            }
+            .disabled(
+                session.isConnecting ||
+                session.hasPendingPowerAction(for: device.id) ||
+                session.devicePresence(for: device.id) != .online ||
+                device.trimmedHost.isEmpty
+            )
+
+            Button(l10n.deviceContextShutdown, role: .destructive) {
+                appDelegate.clearTextFocus()
+                appDelegate.confirmPowerAction(.shutdown, for: device)
+            }
+            .disabled(
+                session.isConnecting ||
+                session.hasPendingPowerAction(for: device.id) ||
+                session.devicePresence(for: device.id) != .online ||
+                device.trimmedHost.isEmpty
+            )
+
             Divider()
 
             Button(l10n.deviceContextDuplicate) {
@@ -1343,7 +1424,11 @@ struct ContentView: View {
     @ViewBuilder
     private func deviceStatusIndicator(for device: DeviceProfile) -> some View {
         let phase = session.wakePhase(for: device.id)
-        if phase.isInProgress {
+        if let powerAction = session.pendingPowerAction(for: device.id) {
+            ProgressView()
+                .controlSize(.mini)
+                .help(powerAction == .restart ? l10n.deviceStatusRestarting : l10n.deviceStatusShuttingDown)
+        } else if phase.isInProgress {
             ProgressView()
                 .controlSize(.mini)
                 .help(l10n.deviceStatusWaking)

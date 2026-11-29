@@ -193,6 +193,7 @@ final class StreamSession: ObservableObject {
     @Published var hostSupportsClipboardText: Bool = false
     @Published var wakePhasesByDevice: [UUID: WakePhase] = [:]
     @Published var devicePresenceByDevice: [UUID: DevicePresence] = [:]
+    @Published var pendingPowerActionByDevice: [UUID: NNPowerAction] = [:]
     @Published var relativeMouseActive: Bool = false
     @Published var showStatsPopover: Bool = false
     @Published var pinStatsOverlay: Bool = false
@@ -234,6 +235,14 @@ final class StreamSession: ObservableObject {
 
     func devicePresence(for deviceId: UUID) -> DevicePresence {
         devicePresenceByDevice[deviceId] ?? .unknown
+    }
+
+    func pendingPowerAction(for id: UUID) -> NNPowerAction? {
+        pendingPowerActionByDevice[id]
+    }
+
+    func hasPendingPowerAction(for id: UUID) -> Bool {
+        pendingPowerActionByDevice[id] != nil
     }
 
     var visibleWakePhaseForSelectedDevice: WakePhase {
@@ -771,6 +780,73 @@ final class StreamSession: ObservableObject {
             }
         }
         wakeTasksByDevice[id] = task
+    }
+
+    func performPowerAction(_ action: NNPowerAction, for id: UUID, onError: ((String) -> Void)? = nil) {
+        guard !isConnecting && !isConnected else { return }
+        guard pendingPowerActionByDevice[id] == nil else { return }
+        guard let device = devices.first(where: { $0.id == id }) else { return }
+        let host = ((selectedDeviceId == id) ? hostAddress : device.host)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty else { return }
+
+        stopWakeMonitoring(for: id, clearStatus: true)
+        pendingPowerActionByDevice[id] = action
+        let isRestart = (action == .restart)
+        let actionLabel = isRestart ? "restart" : "shutdown"
+        let displayName = device.displayTitle(l10n: l10n)
+        statusMessage = isRestart ? l10n.statusRestarting(displayName) : l10n.statusShuttingDown(displayName)
+        ClientLogger.shared.info("Sending forced remote \(actionLabel) to \(displayName) (\(host))")
+
+        Task { [weak self] in
+            let result: Result<Void, Error> = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        try NNStreamClientCore.send(
+                            action,
+                            toHost: host,
+                            controlPort: 48990,
+                            force: true,
+                            timeoutMs: 2500
+                        )
+                        continuation.resume(returning: .success(()))
+                    } catch {
+                        continuation.resume(returning: .failure(error))
+                    }
+                }
+            }
+
+            guard let self = self else { return }
+            self.pendingPowerActionByDevice.removeValue(forKey: id)
+
+            switch result {
+            case .success:
+                if self.warmStandbyHost == host {
+                    self.warmStandbyHost = nil
+                    self.warmStandbyExpiresAt = nil
+                }
+                self.presenceMissCountByDevice[id] = 1
+                self.statusMessage = isRestart
+                    ? self.l10n.statusRestartSent(displayName)
+                    : self.l10n.statusShutdownSent(displayName)
+                ClientLogger.shared.info("Remote \(actionLabel) accepted by \(displayName) (\(host))")
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard let self = self,
+                          self.isAppForegroundActive,
+                          !self.isConnected,
+                          !self.isConnecting else { return }
+                    self.startPresenceMonitoring(immediate: true)
+                }
+            case .failure(let error):
+                let reason = error.localizedDescription
+                self.statusMessage = isRestart
+                    ? self.l10n.statusRestartFailed(displayName, reason)
+                    : self.l10n.statusShutdownFailed(displayName, reason)
+                ClientLogger.shared.error("Remote \(actionLabel) failed for \(displayName) (\(host)): \(reason)")
+                onError?(reason)
+            }
+        }
     }
 
     var effectiveDimensions: (UInt16, UInt16) {

@@ -29,6 +29,7 @@ struct ServerCallbacks {
     std::function<void(const nn::proto::KeyEventPacket&)> on_key;
     std::function<void(const nn::proto::GamepadStatePacket&)> on_gamepad;
     std::function<void(const std::string&)> on_clipboard_text;
+    std::function<nn::proto::PowerActionResponse(const nn::proto::PowerActionRequest&)> on_power_action;
 };
 
 class NetServer {

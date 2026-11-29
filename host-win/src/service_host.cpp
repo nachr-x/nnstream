@@ -439,11 +439,18 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
             if (!worker_alive) {
                 DWORD exit_code = 0;
                 GetExitCodeProcess(worker_pi.hProcess, &exit_code);
-                SvcLog("Worker exited unexpectedly (code=" + std::to_string(exit_code) + "), restarting...");
                 CloseHandle(worker_pi.hThread);
                 CloseHandle(worker_pi.hProcess);
                 worker_pi = {};
                 worker_session = 0xFFFFFFFFu;
+                if (exit_code == 0x40010004u) {
+                    SvcLog("Worker terminated by Windows session shutdown/logoff (code=0x40010004); "
+                           "waiting for service stop or session change...");
+                    HANDLE stop_or_wake[2] = {g_stop_event, g_wake_event};
+                    WaitForMultipleObjects(2, stop_or_wake, FALSE, 15000);
+                    continue;
+                }
+                SvcLog("Worker exited unexpectedly (code=" + std::to_string(exit_code) + "), restarting...");
                 Sleep(1000);
             }
         }

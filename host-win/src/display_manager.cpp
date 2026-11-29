@@ -400,11 +400,36 @@ bool DisplayManager::IsVirtualDisplaySolePrimary(std::wstring& out_gdi_name, std
 
 bool DisplayManager::ApplyStreamDisplay(const DisplayModeRequest& req, std::string& out_error) {
     std::lock_guard<std::mutex> lock(mutex_);
+    return ApplyStreamDisplayLocked(req, false, out_error);
+}
 
+bool DisplayManager::EnsureExclusiveVirtualDisplayActive(const DisplayModeRequest& req, std::string& out_error) {
+    out_error.clear();
+    if (!req.exclusive_virtual_display) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!has_saved_topology_ && !created_zako_monitor_) {
+        return false;
+    }
+    std::wstring sole_gdi;
+    std::string sole_name;
+    if (IsVirtualDisplaySolePrimary(sole_gdi, sole_name)) {
+        active_primary_device_ = sole_gdi;
+        return false;
+    }
+    std::cout << "[DisplayManager] Virtual display is no longer the sole primary display "
+                 "(e.g. post-logon topology reset); re-applying exclusive virtual display...\n";
+    return ApplyStreamDisplayLocked(req, true, out_error);
+}
+
+bool DisplayManager::ApplyStreamDisplayLocked(const DisplayModeRequest& req,
+                                            bool is_reassert,
+                                            std::string& out_error) {
     // Fast path: if the virtual display is already kept warm as the sole (0,0) primary display,
     // reuse it directly with ZERO CREATEMONITOR and ZERO SetDisplayConfig topology churn!
     // This avoids Windows 11 Explorer auto-hide taskbar AppBar race conditions and cuts reconnect time to <200ms.
-    if (req.exclusive_virtual_display) {
+    if (!is_reassert && req.exclusive_virtual_display) {
         std::wstring warm_gdi;
         std::string warm_name;
         if (IsVirtualDisplaySolePrimary(warm_gdi, warm_name)) {
@@ -418,14 +443,27 @@ bool DisplayManager::ApplyStreamDisplay(const DisplayModeRequest& req, std::stri
         }
     }
 
-    SaveCurrentTopology();
+    if (!is_reassert) {
+        SaveCurrentTopology();
+    }
 
     // If ZakoVDD is present and no virtual monitor target is currently attached, create one now.
     // Wait a full 900ms after CREATEMONITOR so Windows PnP & Explorer finish the transient arrival
     // before we switch topology exclusively (prevents Explorer auto-hide taskbar AppBar race).
-    if (req.exclusive_virtual_display && HasZakoVddInterface() && !HasAvailableZakoTarget()) {
+    bool created_here = false;
+    if (!is_reassert && req.exclusive_virtual_display && HasZakoVddInterface() && !HasAvailableZakoTarget()) {
+        if (last_destroy_ms_ != 0) {
+            const uint64_t now_ms = GetTickCount64();
+            if (now_ms >= last_destroy_ms_ && (now_ms - last_destroy_ms_) < 800ULL) {
+                const DWORD wait_ms = static_cast<DWORD>(800ULL - (now_ms - last_destroy_ms_));
+                std::cout << "[DisplayManager] Waiting " << wait_ms
+                          << "ms for previous ZakoVDD teardown before CREATEMONITOR...\n";
+                Sleep(wait_ms);
+            }
+        }
         if (SendZakoVddCommand(L"CREATEMONITOR")) {
             created_zako_monitor_ = true;
+            created_here = true;
             Sleep(900);
         }
     }
@@ -566,15 +604,17 @@ bool DisplayManager::ApplyStreamDisplay(const DisplayModeRequest& req, std::stri
                                       SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES);
         }
         if (status != ERROR_SUCCESS) {
-            if (created_zako_monitor_) {
+            if (created_here) {
                 std::cout << "[DisplayManager] Destroying newly created ZakoVDD monitor after exclusive switch failure.\n";
                 SendZakoVddCommand(L"DESTROYMONITOR");
                 created_zako_monitor_ = false;
                 Sleep(300);
             }
-            has_saved_topology_ = false;
-            saved_paths_.clear();
-            saved_modes_.clear();
+            if (!is_reassert) {
+                has_saved_topology_ = false;
+                saved_paths_.clear();
+                saved_modes_.clear();
+            }
             // Always refresh active_primary_device_ so DXGI captures the real active display instead of a stale GDI name.
             refresh_active_primary();
             out_error = "SetDisplayConfig (exclusive virtual display) failed with code " + std::to_string(status);
@@ -582,6 +622,12 @@ bool DisplayManager::ApplyStreamDisplay(const DisplayModeRequest& req, std::stri
         }
         Sleep(700); // Allow DWM / AMD driver / Explorer auto-hide taskbar migration to settle cleanly
     } else if (req.exclusive_virtual_display) {
+        if (is_reassert) {
+            std::cerr << "[DisplayManager] No available virtual display path found during reassert; "
+                         "leaving current display unchanged.\n";
+            refresh_active_primary();
+            return false;
+        }
         std::cerr << "[DisplayManager] No available virtual display path found; staying on current display.\n";
     }
 
@@ -646,6 +692,7 @@ void DisplayManager::RestoreOriginalTopology() {
     if (created_zako_monitor_) {
         SendZakoVddCommand(L"DESTROYMONITOR");
         created_zako_monitor_ = false;
+        last_destroy_ms_ = GetTickCount64();
     }
     active_primary_device_.clear();
 }
