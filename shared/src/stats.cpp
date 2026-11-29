@@ -5,6 +5,16 @@
 
 namespace nn::stats {
 
+void RollingStats::Reset() {
+    samples_.clear();
+    loss_samples_.clear();
+    last_frame_ts_us_ = 0;
+    smoothed_rtt_ms_ = 0.0;
+    fec_recovered_stripes_ = 0;
+    dropped_frames_ = 0;
+    has_loss_samples_ = false;
+}
+
 void RollingStats::RecordFrame(uint64_t now_us, size_t frame_bytes, double decode_ms, double host_encode_ms) {
     double interval_ms = 0.0;
     if (last_frame_ts_us_ > 0 && now_us >= last_frame_ts_us_) {
@@ -31,11 +41,45 @@ void RollingStats::SetLossCounters(uint64_t fec_recovered_stripes, uint64_t drop
     dropped_frames_ = dropped_frames;
 }
 
+void RollingStats::RecordPacketStats(uint64_t now_us,
+                                     uint32_t expected_shards,
+                                     uint32_t lost_shards,
+                                     uint32_t fec_recovered_stripes,
+                                     uint32_t dropped_frames) {
+    has_loss_samples_ = true;
+    loss_samples_.push_back(LossSample{now_us, expected_shards, lost_shards, fec_recovered_stripes, dropped_frames});
+    while (!loss_samples_.empty() && now_us > loss_samples_.front().ts_us + kLossWindowUs) {
+        loss_samples_.pop_front();
+    }
+}
+
 StreamStatsSnapshot RollingStats::Snapshot(uint64_t now_us) const {
     StreamStatsSnapshot snap;
     snap.rtt_ms = smoothed_rtt_ms_;
-    snap.fec_recovered_stripes = fec_recovered_stripes_;
-    snap.dropped_frames = dropped_frames_;
+    if (has_loss_samples_) {
+        uint64_t sum_expected = 0;
+        uint64_t sum_lost = 0;
+        uint64_t sum_fec = 0;
+        uint64_t sum_dropped = 0;
+        for (const auto& s : loss_samples_) {
+            if (now_us > s.ts_us + kLossWindowUs) {
+                continue;
+            }
+            sum_expected += s.expected_shards;
+            sum_lost += s.lost_shards;
+            sum_fec += s.fec_recovered_stripes;
+            sum_dropped += s.dropped_frames;
+        }
+        snap.packet_loss_percent =
+            (sum_expected > 0)
+                ? std::min(100.0, (100.0 * static_cast<double>(sum_lost)) / static_cast<double>(sum_expected))
+                : 0.0;
+        snap.fec_recovered_stripes = sum_fec;
+        snap.dropped_frames = sum_dropped;
+    } else {
+        snap.fec_recovered_stripes = fec_recovered_stripes_;
+        snap.dropped_frames = dropped_frames_;
+    }
 
     std::vector<double> intervals;
     intervals.reserve(samples_.size());

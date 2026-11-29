@@ -154,12 +154,13 @@ struct L10n {
     var metricRtt: String { t("网络 RTT", "Network RTT") }
     var metricHostEncode: String { t("宿主编码", "Host Encode") }
     var metricLocalDecode: String { t("本地解码", "Local Decode") }
-    var metricFrameP95: String { t("帧间隔 P95", "Frame P95") }
-    var metricFecCursor: String { t("FEC / 光标", "FEC / Cursor") }
-    var cursorLocked: String { t("已锁定", "Locked") }
+    var metricPacketLoss: String { t("丢包率", "Packet Loss") }
+    var metricFecDropped: String { t("FEC / 丢帧", "FEC / Drops") }
     var popoverBrightness: String { t("画面亮度", "Brightness") }
     var popoverShowPill: String { t("左上角卡片", "Overlay Pill") }
     var popoverRequestIdr: String { t("刷新 IDR", "Force IDR") }
+    var popoverPinTooltip: String { t("固定浮窗", "Pin Overlay") }
+    var popoverUnpinTooltip: String { t("取消固定", "Unpin Overlay") }
 
     // Close / Quit confirmation dialogs
     var alertDisconnectTitle: String { t("断开当前串流？", "Disconnect Stream?") }

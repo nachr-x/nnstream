@@ -148,6 +148,7 @@ final class StreamSession: ObservableObject {
     @Published var isConnecting: Bool = false
     @Published var relativeMouseActive: Bool = false
     @Published var showStatsPopover: Bool = false
+    @Published var pinStatsOverlay: Bool = false
     @Published var statusMessage: String = "未连接"
     @Published var serverGpuName: String = ""
     @Published var stats: NNStreamStatsC = NNStreamStatsC()
@@ -347,13 +348,18 @@ final class StreamSession: ObservableObject {
 
         let view = metalView
         let clientCore = core
-        decoder = VideoDecoder { pixelBuffer, isHdr10, decodeMs, frameBytes, hostEncodeMs in
-            view.enqueueFrame(pixelBuffer, isHdr10: isHdr10)
-            clientCore.recordDecodedFrameBytes(UInt(frameBytes), decodeMs: decodeMs, hostEncodeMs: hostEncodeMs)
-        }
+        decoder = VideoDecoder(
+            onFrame: { pixelBuffer, isHdr10, decodeMs, frameBytes, hostEncodeMs in
+                view.enqueueFrame(pixelBuffer, isHdr10: isHdr10)
+                clientCore.recordDecodedFrameBytes(UInt(frameBytes), decodeMs: decodeMs, hostEncodeMs: hostEncodeMs)
+            },
+            onRequestIdr: {
+                clientCore.requestIdr()
+            }
+        )
 
-        core.onVideoFrame = { [weak self] _, data, _, hostEncodeMs, _, isHdr10 in
-            self?.decoder?.decodeAnnexB(data, isHdr10: isHdr10, hostEncodeMs: hostEncodeMs)
+        core.onVideoFrame = { [weak self] _, data, _, hostEncodeMs, isIdr, isHdr10 in
+            self?.decoder?.decodeAnnexB(data, isIdr: isIdr, isHdr10: isHdr10, hostEncodeMs: hostEncodeMs)
         }
 
         core.onAudioFrame = { [weak self] pcmData, _, _, format in
@@ -533,6 +539,7 @@ final class StreamSession: ObservableObject {
         decoder = nil
         isConnected = false
         showStatsPopover = false
+        pinStatsOverlay = false
         statusMessage = message
     }
 }

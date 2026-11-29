@@ -89,6 +89,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         session.metalView.onWindowAttached = { [weak self] win in
             self?.attachWindow(win)
         }
+        session.metalView.onMouseInteraction = { [weak session] in
+            guard let session = session else { return }
+            if session.showStatsPopover && !session.pinStatsOverlay {
+                session.showStatsPopover = false
+            }
+        }
         if let win = window ?? resolveMainWindow() {
             attachWindow(win)
         }
@@ -659,7 +665,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             let pop = NSPopover()
             pop.behavior = .transient
             pop.delegate = self
-            pop.contentViewController = NSHostingController(rootView: StreamStatsPopover(session: session))
+            pop.contentViewController = NSHostingController(
+                rootView: StreamStatsPopover(session: session, showPinButton: false)
+            )
             self.statusItem = item
             self.popover = pop
         } else {
@@ -703,15 +711,24 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     if session.showStatsHud {
-                        Button {
-                            session.showStatsPopover.toggle()
-                        } label: {
-                            minimalHudPill
-                        }
-                        .buttonStyle(.plain)
-                        .help(l10n.hudPillTooltip)
-                        .popover(isPresented: $session.showStatsPopover, arrowEdge: .bottom) {
-                            StreamStatsPopover(session: session)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Button {
+                                session.showStatsPopover.toggle()
+                            } label: {
+                                minimalHudPill
+                            }
+                            .buttonStyle(.plain)
+                            .help(l10n.hudPillTooltip)
+
+                            if session.showStatsPopover {
+                                StreamStatsPopover(session: session, showPinButton: true)
+                                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .strokeBorder(.white.opacity(0.14), lineWidth: 0.75)
+                                    )
+                                    .shadow(color: .black.opacity(0.35), radius: 14, x: 0, y: 6)
+                            }
                         }
                         .padding(12)
                         .allowsHitTesting(!session.relativeMouseActive)
@@ -726,6 +743,7 @@ struct ContentView: View {
         .onChange(of: session.isConnected) { wasConnected, connected in
             if !connected {
                 session.showStatsPopover = false
+                session.pinStatsOverlay = false
             }
             session.statusBar.update(connected: connected, session: session)
             DispatchQueue.main.async {
@@ -971,18 +989,45 @@ struct ContentView: View {
 
 private struct StreamStatsPopover: View {
     @ObservedObject var session: StreamSession
+    let showPinButton: Bool
+
+    init(session: StreamSession, showPinButton: Bool = false) {
+        self.session = session
+        self.showPinButton = showPinButton
+    }
 
     private var l10n: L10n { session.l10n }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(session.serverGpuName.isEmpty ? session.hostAddress : session.serverGpuName)
-                    .font(.headline)
-                    .lineLimit(1)
-                Text(session.activeModeSummary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(session.serverGpuName.isEmpty ? session.hostAddress : session.serverGpuName)
+                        .font(.headline)
+                        .lineLimit(1)
+                    Text(session.activeModeSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 4)
+
+                if showPinButton {
+                    Button {
+                        session.pinStatsOverlay.toggle()
+                        DispatchQueue.main.async {
+                            session.metalView.window?.makeFirstResponder(session.metalView)
+                        }
+                    } label: {
+                        Image(systemName: session.pinStatsOverlay ? "pin.fill" : "pin")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(session.pinStatsOverlay ? Color.accentColor : Color.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(session.pinStatsOverlay ? l10n.popoverUnpinTooltip : l10n.popoverPinTooltip)
+                }
             }
 
             Divider()
@@ -1001,10 +1046,13 @@ private struct StreamStatsPopover: View {
                     metricCell(title: l10n.metricLocalDecode, value: String(format: "%.2f ms", session.stats.decodeMs))
                 }
                 GridRow {
-                    metricCell(title: l10n.metricFrameP95, value: String(format: "%.1f ms", session.stats.p95FrameIntervalMs))
                     metricCell(
-                        title: l10n.metricFecCursor,
-                        value: "\(session.stats.fecRecoveredStripes) · \(session.relativeMouseActive ? l10n.cursorLocked : "0ms")"
+                        title: l10n.metricPacketLoss,
+                        value: String(format: "%.1f%%", session.stats.packetLossPercent)
+                    )
+                    metricCell(
+                        title: l10n.metricFecDropped,
+                        value: "\(session.stats.fecRecoveredStripes) / \(session.stats.droppedFrames)"
                     )
                 }
             }
@@ -1038,6 +1086,9 @@ private struct StreamStatsPopover: View {
                 Spacer()
                 Button(l10n.popoverRequestIdr) {
                     session.core.requestIdr()
+                    DispatchQueue.main.async {
+                        session.metalView.window?.makeFirstResponder(session.metalView)
+                    }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)

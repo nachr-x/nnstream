@@ -175,6 +175,7 @@ nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
     std::mutex _statsMutex;
     std::atomic<uint32_t> _inputSeq;
     std::atomic<uint32_t> _pingSeq;
+    std::atomic<uint64_t> _lastIdrFeedbackUs;
 
     nn::net::VideoDepacketizer _depacketizer;
     nn::stats::RollingStats _stats;
@@ -196,6 +197,7 @@ nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
         _udpFd = -1;
         _inputSeq = 1;
         _pingSeq = 1;
+        _lastIdrFeedbackUs = 0;
         _serverGpuName = @"";
         _serverCapabilities = {false, false};
     }
@@ -438,6 +440,11 @@ static NSString *LocText(NSString *zh, NSString *en) {
     _serverCapabilities.hasVigemDriver = srvHello.has_vigem_driver != 0;
 
     _depacketizer.Reset();
+    {
+        std::lock_guard<std::mutex> lock(_statsMutex);
+        _stats.Reset();
+    }
+    _lastIdrFeedbackUs = 0;
     _running = true;
     _connected = true;
 
@@ -468,21 +475,31 @@ static NSString *LocText(NSString *zh, NSString *en) {
             const auto ptype = static_cast<nn::proto::UdpPacketType>(uh.packet_type);
             if (ptype == nn::proto::UdpPacketType::VideoShard) {
                 auto res = strong->_depacketizer.PushDatagram(buf.data(), static_cast<size_t>(n));
+                if (res.expected_data_shards > 0 || res.lost_data_shards > 0 ||
+                    res.fec_recovered_stripes > 0 || res.dropped_frames > 0) {
+                    std::lock_guard<std::mutex> lock(strong->_statsMutex);
+                    strong->_stats.RecordPacketStats(NowMicros(),
+                                                     res.expected_data_shards,
+                                                     res.lost_data_shards,
+                                                     res.fec_recovered_stripes,
+                                                     res.dropped_frames);
+                }
                 if (res.request_idr) {
-                    nn::proto::VideoFeedbackPacket fb{};
-                    fb.last_complete_frame_id = strong->_depacketizer.LastDeliveredFrameId();
-                    fb.lost_frame_id = res.dropped_frame_id;
-                    fb.request_idr = 1;
-                    [strong sendUdpPacketType:nn::proto::UdpPacketType::VideoFeedback
-                                      payload:&fb
-                                       length:sizeof(fb)];
+                    const uint64_t nowUs = NowMicros();
+                    uint64_t prevUs = strong->_lastIdrFeedbackUs.load();
+                    if (nowUs >= prevUs + 200000ULL &&
+                        strong->_lastIdrFeedbackUs.compare_exchange_strong(prevUs, nowUs)) {
+                        nn::proto::VideoFeedbackPacket fb{};
+                        fb.last_complete_frame_id = strong->_depacketizer.LastDeliveredFrameId();
+                        fb.lost_frame_id = res.dropped_frame_id;
+                        fb.request_idr = 1;
+                        [strong sendUdpPacketType:nn::proto::UdpPacketType::VideoFeedback
+                                          payload:&fb
+                                           length:sizeof(fb)];
+                        [strong requestIdr];
+                    }
                 }
                 if (res.frame_ready) {
-                    {
-                        std::lock_guard<std::mutex> lock(strong->_statsMutex);
-                        strong->_stats.SetLossCounters(strong->_depacketizer.FecRecoveredStripes(),
-                                                       strong->_depacketizer.DroppedFrames());
-                    }
                     NNVideoFrameHandler handler = strong.onVideoFrame;
                     if (handler) {
                         NSData *frameData = [NSData dataWithBytes:res.frame.data.data()
@@ -782,6 +799,7 @@ static NSString *LocText(NSString *zh, NSString *en) {
     out.decodeMs = s.decode_ms;
     out.fecRecoveredStripes = s.fec_recovered_stripes;
     out.droppedFrames = s.dropped_frames;
+    out.packetLossPercent = s.packet_loss_percent;
     return out;
 }
 

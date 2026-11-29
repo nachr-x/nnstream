@@ -104,7 +104,7 @@ public:
             StopStream(force_restore ? DisplayStopAction::ImmediateRestore : DisplayStopAction::UseConfigPolicy);
         };
         cbs.on_update_config = [this](const nn::proto::StreamConfig& cfg) { UpdateConfig(cfg); };
-        cbs.on_request_idr = [this]() { force_idr_ = true; };
+        cbs.on_request_idr = [this]() { RequestIdrFromClient(); };
         cbs.on_mouse_abs = [this](const auto& p) {
             ++stat_mouse_abs_;
             injector_->InjectMouseAbs(p);
@@ -209,6 +209,17 @@ public:
     }
 
 private:
+    void RequestIdrFromClient() {
+        const uint64_t now_us = NowMicros();
+        uint64_t prev_us = last_idr_request_us_.load();
+        if (now_us < prev_us + 150000ULL) {
+            return;
+        }
+        if (last_idr_request_us_.compare_exchange_strong(prev_us, now_us)) {
+            force_idr_ = true;
+        }
+    }
+
     enum class DisplayStopAction {
         KeepForReconnect,
         UseConfigPolicy,
@@ -228,6 +239,7 @@ private:
         active_hdr_ = (cfg.flags & nn::proto::kConfigHdrEnabled) != 0;
         keep_vdd_on_disconnect_ = (cfg.flags & nn::proto::kConfigKeepVirtualDisplayOnDisconnect) != 0;
         streaming_ = true;
+        last_idr_request_us_ = 0;
         force_idr_ = true;
         PublishStatus();
         if ((cfg.flags & nn::proto::kConfigAudioEnabled) != 0) {
@@ -371,6 +383,7 @@ private:
             color_info.max_luminance_nits = 1000;
             color_info.hdr_active = encoder->IsHdr10() ? 1 : 0;
             server_.SendDisplayColorInfo(color_info);
+            force_idr_ = true;
             return true;
         };
 
@@ -534,6 +547,7 @@ private:
                 // Keep queue depth <= 2 so sender never builds latency backlog.
                 if (send_queue.size() >= 2 && !send_queue.front().encoded.is_idr) {
                     send_queue.pop_front();
+                    force_idr_ = true;
                 }
                 send_queue.push_back(SendJob{frame_id++, std::move(encoded), cfg, encode_10us});
             }
@@ -573,6 +587,7 @@ private:
     std::atomic<bool> keep_vdd_on_disconnect_{false};
     std::atomic<uint64_t> vdd_restore_deadline_ms_{0};
     std::atomic<bool> force_idr_{false};
+    std::atomic<uint64_t> last_idr_request_us_{0};
     std::atomic<bool> need_pipeline_reinit_{false};
     std::atomic<uint32_t> pending_bitrate_kbps_{0};
     std::atomic<uint32_t> stat_acq_updated_{0};

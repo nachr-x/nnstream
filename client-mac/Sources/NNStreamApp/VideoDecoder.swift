@@ -6,6 +6,7 @@ import VideoToolbox
 /// Low-latency hardware HEVC (8-bit NV12 & 10-bit P010 HDR) decoder backed by Apple VideoToolbox.
 final class VideoDecoder {
     typealias DecodedFrameCallback = (CVPixelBuffer, Bool, Double, Int, Double) -> Void
+    typealias RequestIdrCallback = () -> Void
 
     private let decodeQueue = DispatchQueue(label: "nn.stream.videotoolbox", qos: .userInteractive)
     private var formatDescription: CMVideoFormatDescription?
@@ -14,11 +15,16 @@ final class VideoDecoder {
     private var sps: Data?
     private var pps: Data?
     private var currentHdr10 = false
+    private var awaitingIdr = false
+    private var consecutiveDecodeErrors = 0
+    private var lastIdrRequestTime: CFAbsoluteTime = 0
     private var lastDecodeErrorLogTime: CFAbsoluteTime = 0
     private let onFrame: DecodedFrameCallback
+    private let onRequestIdr: RequestIdrCallback
 
-    init(onFrame: @escaping DecodedFrameCallback) {
+    init(onFrame: @escaping DecodedFrameCallback, onRequestIdr: @escaping RequestIdrCallback) {
         self.onFrame = onFrame
+        self.onRequestIdr = onRequestIdr
     }
 
     deinit {
@@ -35,20 +41,25 @@ final class VideoDecoder {
             vps = nil
             sps = nil
             pps = nil
+            awaitingIdr = false
+            consecutiveDecodeErrors = 0
+            lastIdrRequestTime = 0
+            lastDecodeErrorLogTime = 0
         }
     }
 
-    func decodeAnnexB(_ annexB: Data, isHdr10: Bool, hostEncodeMs: Double) {
+    func decodeAnnexB(_ annexB: Data, isIdr: Bool, isHdr10: Bool, hostEncodeMs: Double) {
         decodeQueue.async { [weak self] in
-            self?.decodeAnnexBInternal(annexB, isHdr10: isHdr10, hostEncodeMs: hostEncodeMs)
+            self?.decodeAnnexBInternal(annexB, isIdr: isIdr, isHdr10: isHdr10, hostEncodeMs: hostEncodeMs)
         }
     }
 
-    private func decodeAnnexBInternal(_ annexB: Data, isHdr10: Bool, hostEncodeMs: Double) {
+    private func decodeAnnexBInternal(_ annexB: Data, isIdr: Bool, isHdr10: Bool, hostEncodeMs: Double) {
         let nalus = splitAnnexBNALUs(annexB)
         guard !nalus.isEmpty else { return }
 
         var paramSetsChanged = false
+        var hasIdrNalu = false
         var vclNalus: [Data] = []
         vclNalus.reserveCapacity(nalus.count)
 
@@ -57,6 +68,9 @@ final class VideoDecoder {
             // HEVC NAL unit type is bits [6..1] of first byte.
             let nalType = (nalu[0] >> 1) & 0x3F
             switch nalType {
+            case 19, 20, 21: // IDR_W_RADL, IDR_N_LP, CRA_NUT
+                hasIdrNalu = true
+                vclNalus.append(nalu)
             case 32: // VPS
                 if vps != nalu {
                     vps = nalu
@@ -83,8 +97,22 @@ final class VideoDecoder {
             }
         }
 
-        guard let session = session, let fmt = formatDescription, !vclNalus.isEmpty else {
+        let frameIsIdr = isIdr || hasIdrNalu
+        guard let session = session, let fmt = formatDescription else {
+            requestIdrThrottled()
             return
+        }
+        guard !vclNalus.isEmpty else {
+            return
+        }
+        if awaitingIdr {
+            if !frameIsIdr {
+                requestIdrThrottled()
+                return
+            }
+            awaitingIdr = false
+            consecutiveDecodeErrors = 0
+            ClientLogger.shared.info("VideoToolbox recovered on IDR keyframe")
         }
 
         // Convert Annex-B NALUs into 4-byte length-prefixed HVCC sample buffer.
@@ -156,10 +184,24 @@ final class VideoDecoder {
         ) { [weak self] status, _, imageBuffer, _, _ in
             guard status == noErr, let pixelBuffer = imageBuffer else {
                 if status != noErr, let self = self {
-                    let now = CFAbsoluteTimeGetCurrent()
-                    if now - self.lastDecodeErrorLogTime >= 3.0 {
-                        self.lastDecodeErrorLogTime = now
-                        ClientLogger.shared.warn("VideoToolbox decode frame error: OSStatus=\(status)")
+                    self.decodeQueue.async {
+                        self.awaitingIdr = true
+                        self.consecutiveDecodeErrors += 1
+                        let now = CFAbsoluteTimeGetCurrent()
+                        if now - self.lastDecodeErrorLogTime >= 3.0 {
+                            self.lastDecodeErrorLogTime = now
+                            ClientLogger.shared.warn("VideoToolbox decode frame error: OSStatus=\(status), requesting IDR")
+                        }
+                        if status == kVTInvalidSessionErr || self.consecutiveDecodeErrors >= 3 {
+                            if let vps = self.vps, let sps = self.sps, let pps = self.pps {
+                                ClientLogger.shared.warn(
+                                    "Recreating VideoToolbox session after decode failure (OSStatus=\(status), errors=\(self.consecutiveDecodeErrors))"
+                                )
+                                self.recreateSession(vps: vps, sps: sps, pps: pps, hdr10: self.currentHdr10)
+                            }
+                            self.consecutiveDecodeErrors = 0
+                        }
+                        self.requestIdrThrottled()
                     }
                 }
                 return
@@ -167,6 +209,13 @@ final class VideoDecoder {
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - submitStart) * 1000.0
             cb(pixelBuffer, hdrFlag, elapsedMs, frameByteCount, encodeMs)
         }
+    }
+
+    private func requestIdrThrottled() {
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now - lastIdrRequestTime >= 0.25 else { return }
+        lastIdrRequestTime = now
+        onRequestIdr()
     }
 
     private func recreateSession(vps: Data, sps: Data, pps: Data, hdr10: Bool) {

@@ -119,6 +119,7 @@ final class MetalStreamNSView: NSView {
     var onRelativeModeChanged: ((Bool) -> Void)?
     var onRequestCloseConfirm: (() -> Void)?
     var onWindowAttached: ((NSWindow) -> Void)?
+    var onMouseInteraction: (() -> Void)?
 
     private let colorLock = NSLock()
     private var sdrWhiteNits: Float = 80.0
@@ -665,6 +666,7 @@ final class MetalStreamNSView: NSView {
     override func otherMouseDragged(with event: NSEvent) { sendMouseMotion(event) }
 
     override func mouseDown(with event: NSEvent) {
+        onMouseInteraction?()
         window?.makeFirstResponder(self)
         reconcileModifiers(with: event.modifierFlags)
         if !remoteCursorVisible && !relativeMouseMode {
@@ -674,11 +676,13 @@ final class MetalStreamNSView: NSView {
     }
     override func mouseUp(with event: NSEvent) { core?.sendMouseButton(1, pressed: false) }
     override func rightMouseDown(with event: NSEvent) {
+        onMouseInteraction?()
         reconcileModifiers(with: event.modifierFlags)
         core?.sendMouseButton(2, pressed: true)
     }
     override func rightMouseUp(with event: NSEvent) { core?.sendMouseButton(2, pressed: false) }
     override func otherMouseDown(with event: NSEvent) {
+        onMouseInteraction?()
         reconcileModifiers(with: event.modifierFlags)
         let btn: UInt8 = event.buttonNumber == 2 ? 3 : (event.buttonNumber == 3 ? 4 : 5)
         core?.sendMouseButton(btn, pressed: true)

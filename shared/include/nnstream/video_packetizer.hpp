@@ -53,6 +53,10 @@ struct DepacketizerResult {
     bool frame_ready = false;
     bool request_idr = false;
     uint32_t dropped_frame_id = 0;
+    uint32_t expected_data_shards = 0;
+    uint32_t lost_data_shards = 0;
+    uint32_t fec_recovered_stripes = 0;
+    uint32_t dropped_frames = 0;
     ReassembledFrame frame;
 };
 
@@ -69,6 +73,7 @@ public:
     uint32_t LastDeliveredFrameId() const { return last_delivered_frame_id_; }
     uint64_t FecRecoveredStripes() const { return fec_recovered_stripes_; }
     uint64_t DroppedFrames() const { return dropped_frames_; }
+    bool AwaitingIdr() const { return awaiting_idr_; }
 
 private:
     struct StripeState {
@@ -95,12 +100,19 @@ private:
         std::vector<StripeState> stripes;
     };
 
-    void PruneOlderThan(uint32_t min_frame_id, bool& out_dropped, uint32_t& out_dropped_id);
+    void PruneOlderThan(uint32_t min_frame_id,
+                        bool& out_dropped,
+                        uint32_t& out_dropped_id,
+                        uint32_t& out_expected_shards,
+                        uint32_t& out_lost_shards,
+                        uint32_t& out_dropped_frames);
 
     uint32_t max_inflight_frames_;
     bool has_delivered_ = false;
+    bool awaiting_idr_ = false;
     uint32_t last_delivered_frame_id_ = 0;
     uint32_t highest_seen_frame_id_ = 0;
+    uint32_t last_frame_data_shards_ = 0;
     uint64_t fec_recovered_stripes_ = 0;
     uint64_t dropped_frames_ = 0;
     std::unordered_map<uint32_t, FrameState> inflight_;

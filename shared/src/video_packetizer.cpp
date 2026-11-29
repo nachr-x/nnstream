@@ -136,16 +136,22 @@ PacketizedFrame VideoPacketizer::Packetize(uint32_t frame_id,
         }
     }
 
-    // Ultra-low-latency line-rate pacing:
+    // Smooth UDP pacing:
     // Small frames (<= 24 packets, ~33KB) blast immediately with 0 pacing delay.
-    // Larger 4K/5K frames pace at ~650 Mbps (~17us/packet), capped at 25% of frame budget
-    // so they never saturate switch micro-buffers and never delay the next frame.
+    // Larger 4K/5K frames spread bursts up to 50% of the frame budget, capped at ~2.5x target
+    // bitrate (100..650 Mbps) to prevent Wi-Fi/router queue drops without hurting 120Hz latency.
     if (out.datagrams.size() > 24 && target_fps > 0) {
         const uint32_t frame_budget_us = 1000000u / target_fps;
-        const uint32_t max_window_us = (frame_budget_us * 25u) / 100u;
+        const uint32_t max_window_us = (frame_budget_us * 50u) / 100u;
         const uint32_t by_window = max_window_us / static_cast<uint32_t>(out.datagrams.size());
-        const uint32_t target_line_us = (target_bitrate_kbps >= 150000) ? 14u : 18u;
-        out.pacing_interval_us = std::min(by_window, target_line_us);
+        const uint64_t burst_kbps = std::clamp<uint64_t>(
+            static_cast<uint64_t>(target_bitrate_kbps) * 5ULL / 2ULL,
+            100000ULL,
+            650000ULL);
+        const uint64_t avg_dgram_bits = static_cast<uint64_t>(kMinVideoDatagramSize + shard_payload) * 8ULL;
+        const uint32_t target_burst_us = static_cast<uint32_t>(
+            std::max<uint64_t>(1ULL, (avg_dgram_bits * 1000ULL) / burst_kbps));
+        out.pacing_interval_us = std::min(by_window, target_burst_us);
     } else {
         out.pacing_interval_us = 0;
     }
@@ -158,19 +164,57 @@ VideoDepacketizer::VideoDepacketizer(uint32_t max_inflight_frames)
 
 void VideoDepacketizer::Reset() {
     has_delivered_ = false;
+    awaiting_idr_ = false;
     last_delivered_frame_id_ = 0;
     highest_seen_frame_id_ = 0;
+    last_frame_data_shards_ = 0;
     fec_recovered_stripes_ = 0;
     dropped_frames_ = 0;
     inflight_.clear();
 }
 
-void VideoDepacketizer::PruneOlderThan(uint32_t min_frame_id, bool& out_dropped, uint32_t& out_dropped_id) {
+void VideoDepacketizer::PruneOlderThan(uint32_t min_frame_id,
+                                       bool& out_dropped,
+                                       uint32_t& out_dropped_id,
+                                       uint32_t& out_expected_shards,
+                                       uint32_t& out_lost_shards,
+                                       uint32_t& out_dropped_frames) {
     for (auto it = inflight_.begin(); it != inflight_.end();) {
         if (it->first < min_frame_id) {
+            const FrameState& f = it->second;
             out_dropped = true;
             out_dropped_id = std::max(out_dropped_id, it->first);
             ++dropped_frames_;
+            ++out_dropped_frames;
+
+            uint16_t sample_shard_bytes = 0;
+            for (const auto& s : f.stripes) {
+                if (s.shard_bytes > 0) {
+                    sample_shard_bytes = s.shard_bytes;
+                    break;
+                }
+            }
+            const uint32_t est_total_shards =
+                (sample_shard_bytes > 0 && f.frame_byte_size > 0)
+                    ? static_cast<uint32_t>((f.frame_byte_size + sample_shard_bytes - 1) / sample_shard_bytes)
+                    : std::max<uint32_t>(1u, last_frame_data_shards_);
+            const uint32_t est_per_stripe =
+                std::max<uint32_t>(1u, est_total_shards / std::max<uint32_t>(1u, f.stripe_count));
+
+            for (const auto& s : f.stripes) {
+                if (s.completed) {
+                    continue;
+                }
+                if (s.data_shards > 0) {
+                    const uint32_t got_data = std::min<uint32_t>(s.received_count, s.data_shards);
+                    out_expected_shards += s.data_shards;
+                    out_lost_shards += (s.data_shards > got_data) ? (s.data_shards - got_data) : 0u;
+                } else {
+                    out_expected_shards += est_per_stripe;
+                    out_lost_shards += est_per_stripe;
+                }
+            }
+
             it = inflight_.erase(it);
         } else {
             ++it;
@@ -214,12 +258,28 @@ DepacketizerResult VideoDepacketizer::PushDatagram(const uint8_t* data, size_t l
             const uint32_t min_keep = highest_seen_frame_id_ - max_inflight_frames_ + 1;
             bool dropped = false;
             uint32_t dropped_id = 0;
-            PruneOlderThan(min_keep, dropped, dropped_id);
+            uint32_t pruned_expected = 0;
+            uint32_t pruned_lost = 0;
+            uint32_t pruned_dropped_frames = 0;
+            PruneOlderThan(min_keep, dropped, dropped_id, pruned_expected, pruned_lost, pruned_dropped_frames);
+            res.expected_data_shards += pruned_expected;
+            res.lost_data_shards += pruned_lost;
+            res.dropped_frames += pruned_dropped_frames;
             if (dropped) {
+                awaiting_idr_ = true;
                 res.request_idr = true;
                 res.dropped_frame_id = dropped_id;
             }
         }
+    }
+
+    // While waiting for an IDR keyframe after a broken chain, ignore subsequent P-frames so
+    // we don't waste FEC/reassembly work or feed broken references into VideoToolbox.
+    const bool shard_is_idr = (vh.frame_flags & proto::kVideoFlagIdr) != 0;
+    if (awaiting_idr_ && !shard_is_idr) {
+        res.request_idr = true;
+        res.dropped_frame_id = res.dropped_frame_id != 0 ? res.dropped_frame_id : last_delivered_frame_id_;
+        return res;
     }
 
     auto& frame = inflight_[vh.frame_id];
@@ -262,14 +322,13 @@ DepacketizerResult VideoDepacketizer::PushDatagram(const uint8_t* data, size_t l
     }
 
     if (stripe.received_count >= stripe.data_shards) {
-        bool missing_data = false;
+        uint32_t missing_data = 0;
         for (size_t i = 0; i < stripe.data_shards; ++i) {
             if (!stripe.present[i]) {
-                missing_data = true;
-                break;
+                ++missing_data;
             }
         }
-        if (missing_data) {
+        if (missing_data > 0) {
             if (!fec::ReedSolomon::Decode(stripe.data_shards,
                                           stripe.parity_shards,
                                           stripe.shard_bytes,
@@ -280,12 +339,59 @@ DepacketizerResult VideoDepacketizer::PushDatagram(const uint8_t* data, size_t l
             stripe.used_fec = true;
             frame.used_fec = true;
             ++fec_recovered_stripes_;
+            ++res.fec_recovered_stripes;
         }
+        res.expected_data_shards += stripe.data_shards;
+        res.lost_data_shards += missing_data;
         stripe.completed = true;
         ++frame.completed_stripes;
     }
 
     if (frame.completed_stripes == frame.stripe_count) {
+        const uint32_t delivered_id = frame.frame_id;
+        const bool is_idr = (frame.frame_flags & proto::kVideoFlagIdr) != 0;
+        const bool has_gap = has_delivered_ && (delivered_id > last_delivered_frame_id_ + 1);
+        uint32_t frame_data_shards = 0;
+        for (const auto& s : frame.stripes) {
+            frame_data_shards += s.data_shards;
+        }
+        last_frame_data_shards_ = frame_data_shards;
+
+        // Latest-frame-wins: drop any older incomplete frames once a newer frame finishes.
+        bool dropped = false;
+        uint32_t dropped_id = 0;
+        uint32_t pruned_expected = 0;
+        uint32_t pruned_lost = 0;
+        uint32_t pruned_dropped_frames = 0;
+        PruneOlderThan(delivered_id, dropped, dropped_id, pruned_expected, pruned_lost, pruned_dropped_frames);
+        res.expected_data_shards += pruned_expected;
+        res.lost_data_shards += pruned_lost;
+        res.dropped_frames += pruned_dropped_frames;
+
+        if (!is_idr && (!has_delivered_ || dropped || has_gap)) {
+            if (!dropped && has_gap) {
+                const uint32_t missing_frames =
+                    std::min<uint32_t>(delivered_id - last_delivered_frame_id_ - 1u, 10u);
+                const uint32_t est_shards = std::max<uint32_t>(1u, frame_data_shards);
+                dropped_frames_ += missing_frames;
+                res.dropped_frames += missing_frames;
+                res.expected_data_shards += missing_frames * est_shards;
+                res.lost_data_shards += missing_frames * est_shards;
+            }
+            awaiting_idr_ = true;
+            res.frame_ready = false;
+            res.request_idr = true;
+            res.dropped_frame_id = dropped ? dropped_id : (has_gap ? (delivered_id - 1) : delivered_id);
+            inflight_.erase(delivered_id);
+            has_delivered_ = true;
+            last_delivered_frame_id_ = delivered_id;
+            return res;
+        }
+
+        if (is_idr) {
+            awaiting_idr_ = false;
+        }
+
         res.frame_ready = true;
         res.frame.frame_id = frame.frame_id;
         res.frame.capture_ts_us = frame.capture_ts_us;
@@ -306,19 +412,7 @@ DepacketizerResult VideoDepacketizer::PushDatagram(const uint8_t* data, size_t l
             }
         }
 
-        const uint32_t delivered_id = frame.frame_id;
         inflight_.erase(delivered_id);
-
-        // Latest-frame-wins: drop any older incomplete frames once a newer frame finishes.
-        bool dropped = false;
-        uint32_t dropped_id = 0;
-        PruneOlderThan(delivered_id, dropped, dropped_id);
-        if (dropped && (res.frame.frame_flags & proto::kVideoFlagIdr) == 0) {
-            // An earlier P-frame was lost; signal host to refresh unless this frame is already an IDR.
-            res.request_idr = true;
-            res.dropped_frame_id = dropped_id;
-        }
-
         has_delivered_ = true;
         last_delivered_frame_id_ = delivered_id;
     }

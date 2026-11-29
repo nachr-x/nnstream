@@ -118,9 +118,15 @@ void Test4KFramePacketizeShuffleAndLossRecovery() {
 
     nn::net::VideoDepacketizer depacketizer;
     nn::net::DepacketizerResult final_res;
+    uint32_t total_expected = 0;
+    uint32_t total_lost = 0;
+    uint32_t total_fec_stripes = 0;
     auto d0 = std::chrono::steady_clock::now();
     for (const auto& dg : delivered) {
         auto r = depacketizer.PushDatagram(dg.bytes.data(), dg.bytes.size());
+        total_expected += r.expected_data_shards;
+        total_lost += r.lost_data_shards;
+        total_fec_stripes += r.fec_recovered_stripes;
         if (r.frame_ready) {
             final_res = std::move(r);
             break;
@@ -136,6 +142,9 @@ void Test4KFramePacketizeShuffleAndLossRecovery() {
     NN_CHECK(final_res.frame.recovered_by_fec);
     NN_CHECK(final_res.frame.data == payload);
     NN_CHECK(depacketizer.FecRecoveredStripes() > 0);
+    NN_CHECK(total_expected > 0);
+    NN_CHECK(total_lost > 0);
+    NN_CHECK(total_fec_stripes > 0);
 
     std::cout << "[PASS] 320KB 4K frame RS-FEC packetize=" << encode_ms
               << "ms, shuffled+loss depacketize=" << decode_ms
@@ -148,23 +157,111 @@ void TestLatestFrameWinsAndStaleEviction() {
 
     std::vector<uint8_t> f1(4000, 0x11);
     std::vector<uint8_t> f2(4000, 0x22);
+    std::vector<uint8_t> f3(4000, 0x33);
+    std::vector<uint8_t> f4(4000, 0x44);
+    std::vector<uint8_t> f5(4000, 0x55);
 
-    auto p1 = packetizer.Packetize(1, f1.data(), f1.size(), 1000, 0,
+    auto p1 = packetizer.Packetize(1, f1.data(), f1.size(), 1000, nn::proto::kVideoFlagIdr,
                                    nn::proto::CodecType::Hevc8Bit, 0, 200000, 120);
     auto p2 = packetizer.Packetize(2, f2.data(), f2.size(), 9333, 0,
                                    nn::proto::CodecType::Hevc8Bit, 0, 200000, 120);
+    auto p3 = packetizer.Packetize(3, f3.data(), f3.size(), 17666, 0,
+                                   nn::proto::CodecType::Hevc8Bit, 0, 200000, 120);
+    auto p4 = packetizer.Packetize(4, f4.data(), f4.size(), 25999, 0,
+                                   nn::proto::CodecType::Hevc8Bit, 0, 200000, 120);
+    auto p5 = packetizer.Packetize(5, f5.data(), f5.size(), 34332, nn::proto::kVideoFlagIdr,
+                                   nn::proto::CodecType::Hevc8Bit, 0, 200000, 120);
 
-    // Deliver only partial frame 1, then complete frame 2.
-    NN_CHECK(!depacketizer.PushDatagram(p1.datagrams[0].bytes.data(), p1.datagrams[0].bytes.size()).frame_ready);
-
+    // Deliver IDR frame 1 cleanly.
     nn::net::DepacketizerResult res;
-    for (const auto& dg : p2.datagrams) {
+    for (const auto& dg : p1.datagrams) {
         res = depacketizer.PushDatagram(dg.bytes.data(), dg.bytes.size());
     }
     NN_CHECK(res.frame_ready);
-    NN_CHECK(res.frame.frame_id == 2);
-    NN_CHECK(res.request_idr); // Frame 1 was incomplete when P-frame 2 arrived.
+    NN_CHECK(res.frame.frame_id == 1);
+    NN_CHECK(!depacketizer.AwaitingIdr());
+
+    // Deliver only partial frame 2 (P-frame), then complete frame 3 (P-frame).
+    NN_CHECK(!depacketizer.PushDatagram(p2.datagrams[0].bytes.data(), p2.datagrams[0].bytes.size()).frame_ready);
+    for (const auto& dg : p3.datagrams) {
+        res = depacketizer.PushDatagram(dg.bytes.data(), dg.bytes.size());
+    }
+    NN_CHECK(!res.frame_ready);
+    NN_CHECK(res.request_idr);
+    NN_CHECK(depacketizer.AwaitingIdr());
     NN_CHECK(depacketizer.DroppedFrames() == 1);
+
+    // Subsequent P-frame 4 is gated while awaiting IDR.
+    for (const auto& dg : p4.datagrams) {
+        res = depacketizer.PushDatagram(dg.bytes.data(), dg.bytes.size());
+    }
+    NN_CHECK(!res.frame_ready);
+    NN_CHECK(res.request_idr);
+    NN_CHECK(depacketizer.AwaitingIdr());
+
+    // IDR frame 5 clears the awaiting-IDR gate and recovers output.
+    for (const auto& dg : p5.datagrams) {
+        res = depacketizer.PushDatagram(dg.bytes.data(), dg.bytes.size());
+    }
+    NN_CHECK(res.frame_ready);
+    NN_CHECK(res.frame.frame_id == 5);
+    NN_CHECK(!depacketizer.AwaitingIdr());
+}
+
+void TestWholeFrameGapTriggersIdrGateAndRecovery() {
+    nn::net::VideoPacketizer packetizer;
+    nn::net::VideoDepacketizer depacketizer;
+
+    std::vector<uint8_t> f1(4000, 0x10);
+    std::vector<uint8_t> f3(4000, 0x30);
+    std::vector<uint8_t> f4(4000, 0x40);
+
+    auto p1 = packetizer.Packetize(1, f1.data(), f1.size(), 1000, nn::proto::kVideoFlagIdr,
+                                   nn::proto::CodecType::Hevc8Bit, 0, 200000, 60);
+    auto p3 = packetizer.Packetize(3, f3.data(), f3.size(), 34333, 0,
+                                   nn::proto::CodecType::Hevc8Bit, 0, 200000, 60);
+    auto p4 = packetizer.Packetize(4, f4.data(), f4.size(), 51000, nn::proto::kVideoFlagIdr,
+                                   nn::proto::CodecType::Hevc8Bit, 0, 200000, 60);
+
+    nn::net::DepacketizerResult res;
+    for (const auto& dg : p1.datagrams) {
+        res = depacketizer.PushDatagram(dg.bytes.data(), dg.bytes.size());
+    }
+    NN_CHECK(res.frame_ready);
+
+    // Frame 2 is completely lost (0 packets arrived); P-frame 3 must trigger the IDR gate.
+    for (const auto& dg : p3.datagrams) {
+        res = depacketizer.PushDatagram(dg.bytes.data(), dg.bytes.size());
+    }
+    NN_CHECK(!res.frame_ready);
+    NN_CHECK(res.request_idr);
+    NN_CHECK(depacketizer.AwaitingIdr());
+    NN_CHECK(depacketizer.DroppedFrames() == 1);
+
+    // IDR frame 4 recovers immediately.
+    for (const auto& dg : p4.datagrams) {
+        res = depacketizer.PushDatagram(dg.bytes.data(), dg.bytes.size());
+    }
+    NN_CHECK(res.frame_ready);
+    NN_CHECK(res.frame.frame_id == 4);
+    NN_CHECK(!depacketizer.AwaitingIdr());
+}
+
+void TestPacingWindowSmoothing() {
+    nn::net::VideoPacketizer packetizer;
+
+    std::vector<uint8_t> small_payload(8 * 1024, 0xAA);
+    auto small_pkt = packetizer.Packetize(1, small_payload.data(), small_payload.size(), 1000, 0,
+                                          nn::proto::CodecType::Hevc8Bit, 10, 200000, 60);
+    NN_CHECK(small_pkt.datagrams.size() <= 24);
+    NN_CHECK(small_pkt.pacing_interval_us == 0);
+
+    std::vector<uint8_t> large_idr(800 * 1024, 0xBB);
+    auto large_pkt = packetizer.Packetize(2, large_idr.data(), large_idr.size(), 17666, nn::proto::kVideoFlagIdr,
+                                          nn::proto::CodecType::Hevc8Bit, 10, 200000, 60);
+    NN_CHECK(large_pkt.datagrams.size() > 24);
+    NN_CHECK(large_pkt.pacing_interval_us >= 11);
+    NN_CHECK(large_pkt.pacing_interval_us * large_pkt.datagrams.size() <= 8333);
 }
 
 void TestRollingStats() {
@@ -173,12 +270,21 @@ void TestRollingStats() {
         stats.RecordFrame(1000000ULL + static_cast<uint64_t>(i) * 8333ULL, 208333, 2.5);
     }
     stats.RecordRtt(0.8);
-    stats.SetLossCounters(3, 0);
-    auto snap = stats.Snapshot(1000000ULL + 119ULL * 8333ULL);
+    const uint64_t t0 = 1000000ULL + 119ULL * 8333ULL;
+    stats.RecordPacketStats(t0, 200, 5, 2, 1);
+    auto snap = stats.Snapshot(t0);
     NN_CHECK(snap.fps >= 119.0);
     NN_CHECK(snap.bitrate_mbps > 190.0 && snap.bitrate_mbps < 210.0);
     NN_CHECK(snap.avg_frame_interval_ms > 8.0 && snap.avg_frame_interval_ms < 8.6);
     NN_CHECK(snap.rtt_ms > 0.7 && snap.rtt_ms < 0.9);
+    NN_CHECK(snap.packet_loss_percent > 2.49 && snap.packet_loss_percent < 2.51);
+    NN_CHECK(snap.fec_recovered_stripes == 2);
+    NN_CHECK(snap.dropped_frames == 1);
+
+    auto expired_snap = stats.Snapshot(t0 + 2500000ULL);
+    NN_CHECK(expired_snap.packet_loss_percent == 0.0);
+    NN_CHECK(expired_snap.fec_recovered_stripes == 0);
+    NN_CHECK(expired_snap.dropped_frames == 0);
 }
 
 void TestMtuAutoSizingAndCustomShardPayload() {
@@ -224,6 +330,8 @@ int main() {
     TestReedSolomonMultiLoss();
     Test4KFramePacketizeShuffleAndLossRecovery();
     TestLatestFrameWinsAndStaleEviction();
+    TestWholeFrameGapTriggersIdrGateAndRecovery();
+    TestPacingWindowSmoothing();
     TestRollingStats();
     TestMtuAutoSizingAndCustomShardPayload();
     std::cout << "All nnStream shared tests passed!\n";

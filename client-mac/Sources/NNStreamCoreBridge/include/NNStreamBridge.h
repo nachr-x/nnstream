@@ -27,6 +27,7 @@ typedef struct {
     double decodeMs;
     uint64_t fecRecoveredStripes;
     uint64_t droppedFrames;
+    double packetLossPercent;
 } NNStreamStatsC;
 
 typedef struct {
