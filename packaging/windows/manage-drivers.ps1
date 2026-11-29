@@ -252,19 +252,97 @@ namespace NNStream {
 "@
 }
 
+function Get-WindowsBuildNumber {
+    try {
+        $cv = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction Stop
+        if ($cv.CurrentBuildNumber) {
+            return [int]$cv.CurrentBuildNumber
+        }
+    } catch {}
+    return [Environment]::OSVersion.Version.Build
+}
+
 function Find-ExistingZakoDevice {
     $devs = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
         $_.FriendlyName -match 'Zako' -or $_.InstanceId -match 'ZAKOVDD'
     }
-    return $devs
+    return @($devs)
+}
+
+function Get-DevicePropertyData {
+    param(
+        [string]$InstanceId,
+        [string]$KeyName
+    )
+    try {
+        $prop = Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName $KeyName -ErrorAction Stop
+        return $prop.Data
+    } catch {
+        return $null
+    }
+}
+
+function Remove-IncompatibleWin10ZakoPackages {
+    param([string[]]$ExtraInfNames = @())
+
+    $oemInfs = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($n in $ExtraInfNames) {
+        if (-not [string]::IsNullOrWhiteSpace($n) -and $n -match '^oem\d+\.inf$') {
+            $oemInfs.Add($n.Trim()) | Out-Null
+        }
+    }
+
+    # Scan DriverStore for any staged ZakoVDD oem*.inf packages using the Win11 99.x/100.x DriverVer namespace.
+    try {
+        $infFiles = Get-ChildItem -Path "$env:SystemRoot\INF\oem*.inf" -ErrorAction SilentlyContinue
+        foreach ($f in $infFiles) {
+            $raw = Get-Content -Path $f.FullName -Raw -ErrorAction SilentlyContinue
+            if (-not $raw) { continue }
+            if ($raw -match 'Root\\ZakoVDD' -and $raw -match 'DriverVer\s*=\s*[^,\r\n]+,\s*(99|100)\.') {
+                $oemInfs.Add($f.Name) | Out-Null
+            }
+        }
+    } catch {
+        Write-Log "Warning: failed to scan oem*.inf for Win11 ZakoVDD packages: $($_.Exception.Message)"
+    }
+
+    foreach ($oem in $oemInfs) {
+        Write-Log "Removing incompatible Win11 ZakoVDD package '$oem' from DriverStore..."
+        $delOut = & pnputil.exe /delete-driver "$oem" /uninstall /force 2>&1
+        Write-Log ("pnputil /delete-driver {0} exit={1}: {2}" -f $oem, $LASTEXITCODE, ($delOut -join " | "))
+    }
+}
+
+function Remove-ExtraZakoDevices {
+    param([object[]]$Devices)
+    if (-not $Devices -or $Devices.Count -le 1) {
+        return
+    }
+    for ($i = 1; $i -lt $Devices.Count; $i++) {
+        $extraId = $Devices[$i].InstanceId
+        Write-Log "Removing duplicate ZakoVDD device $extraId..."
+        $rmOut = & pnputil.exe /remove-device "$extraId" 2>&1
+        Write-Log ("pnputil /remove-device {0} exit={1}: {2}" -f $extraId, $LASTEXITCODE, ($rmOut -join " | "))
+    }
+    # Restart surviving device so the shared ZakoVDDGroup WUDFHost reinitializes its global device context cleanly.
+    $keepId = $Devices[0].InstanceId
+    $rstOut = & pnputil.exe /restart-device "$keepId" 2>&1
+    Write-Log ("pnputil /restart-device {0} exit={1}: {2}" -f $keepId, $LASTEXITCODE, ($rstOut -join " | "))
 }
 
 function Invoke-InstallZakoVDD {
-    $zakoDir = Join-Path $InstallDir "drivers\ZakoVDD"
-    $infPath = Join-Path $zakoDir "ZakoVDD.inf"
-    $catPath = Join-Path $zakoDir "ZakoVDD.cat"
-    $tplPath = Join-Path $zakoDir "vdd_settings.template.xml"
-    $xmlPath = Join-Path $zakoDir "vdd_settings.xml"
+    $osBuild = Get-WindowsBuildNumber
+    $isWin10 = ($osBuild -lt 22000)
+
+    $configDir = Join-Path $InstallDir "drivers\ZakoVDD"
+    $win10Dir  = Join-Path $InstallDir "drivers\ZakoVDD-win10"
+    $driverDir = if ($isWin10 -and (Test-Path (Join-Path $win10Dir "ZakoVDD.inf"))) { $win10Dir } else { $configDir }
+    $infPath   = Join-Path $driverDir "ZakoVDD.inf"
+    $catPath   = Join-Path $driverDir "ZakoVDD.cat"
+    $tplPath   = Join-Path $configDir "vdd_settings.template.xml"
+    $xmlPath   = Join-Path $configDir "vdd_settings.xml"
+
+    Write-Log ("Detected Windows build {0} ({1}); using ZakoVDD package at '{2}'" -f $osBuild, $(if ($isWin10) { "Windows 10" } else { "Windows 11+" }), $driverDir)
 
     if (-not (Test-Path $infPath)) {
         throw "ZakoVDD.inf not found at $infPath"
@@ -293,15 +371,48 @@ function Invoke-InstallZakoVDD {
         if (-not (Test-Path $regPath)) {
             New-Item -Path $regPath -Force | Out-Null
         }
-        Set-ItemProperty -Path $regPath -Name "VDDPATH" -Value $zakoDir -Type String
-        Write-Log "Wrote '$xmlPath' (GPU='$gpuName') and set VDDPATH='$zakoDir'"
+        Set-ItemProperty -Path $regPath -Name "VDDPATH" -Value $configDir -Type String
+        Write-Log "Wrote '$xmlPath' (GPU='$gpuName') and set VDDPATH='$configDir'"
     }
 
     # 2. Check if Zako Display Adapter PnP device is already installed and healthy.
-    $existingDev = Find-ExistingZakoDevice
-    if ($existingDev) {
-        Write-Log ("ZakoVDD device already installed: {0} (Status={1}); skipping driver install." -f $existingDev[0].InstanceId, $existingDev[0].Status)
-        return
+    #    On Windows 10, replace any previously installed Win11 99.x/100.x ZakoVDD package or broken stack
+    #    missing IndirectKmd, otherwise Windows driver ranking keeps loading the incompatible 100.x driver.
+    $existingDevs = Find-ExistingZakoDevice
+    if ($existingDevs.Count -gt 0) {
+        $needWin10Replace = $false
+        $oldInfs = @()
+        if ($isWin10) {
+            foreach ($dev in $existingDevs) {
+                $verStr = [string](Get-DevicePropertyData -InstanceId $dev.InstanceId -KeyName "DEVPKEY_Device_DriverVersion")
+                $infStr = [string](Get-DevicePropertyData -InstanceId $dev.InstanceId -KeyName "DEVPKEY_Device_DriverInfPath")
+                $stack  = @(Get-DevicePropertyData -InstanceId $dev.InstanceId -KeyName "DEVPKEY_Device_Stack")
+                $hasIndirectKmd = ($stack -join ";") -match 'IndirectKmd'
+                $isWin11Version = ($verStr -match '^(99|100)\.')
+                if ($isWin11Version -or (-not $hasIndirectKmd)) {
+                    Write-Log ("Detected incompatible/unattached ZakoVDD on Win10: {0} (ver='{1}', inf='{2}', stack='{3}'); replacing with Win10 driver..." -f $dev.InstanceId, $verStr, $infStr, ($stack -join ","))
+                    $needWin10Replace = $true
+                    if ($infStr) { $oldInfs += $infStr }
+                }
+            }
+        }
+
+        if (-not $needWin10Replace) {
+            Remove-ExtraZakoDevices -Devices $existingDevs
+            Write-Log ("ZakoVDD device already installed: {0} (Status={1}); skipping driver install." -f $existingDevs[0].InstanceId, $existingDevs[0].Status)
+            return
+        }
+
+        foreach ($dev in $existingDevs) {
+            Write-Log "Removing incompatible PnP device $($dev.InstanceId)..."
+            $rmOut = & pnputil.exe /remove-device "$($dev.InstanceId)" 2>&1
+            Write-Log ("pnputil /remove-device exit={0}: {1}" -f $LASTEXITCODE, ($rmOut -join " | "))
+        }
+        Remove-IncompatibleWin10ZakoPackages -ExtraInfNames $oldInfs
+        Start-Sleep -Seconds 1
+    } elseif ($isWin10) {
+        # Even if no device node exists yet, purge any leftover 99.x/100.x ZakoVDD packages so driver ranking picks 15.x.
+        Remove-IncompatibleWin10ZakoPackages
     }
 
     # 3. Trust ZakoVDD signing certificate into LocalMachine Root + TrustedPublisher (no Test Signing Mode!).
@@ -312,17 +423,27 @@ function Invoke-InstallZakoVDD {
     $pnpOut = & pnputil.exe /add-driver "$infPath" /install 2>&1
     Write-Log ("pnputil /add-driver exit={0}: {1}" -f $LASTEXITCODE, ($pnpOut -join " | "))
 
-    # 5. Create root-enumerated Root\ZakoVDD device node and bind driver.
-    Ensure-RootDeviceHelperType
-    $reboot = $false
-    Write-Log "Creating Root\ZakoVDD device node and binding ZakoVDD.inf..."
-    [NNStream.RootDeviceInstaller]::InstallRootDevice($infPath, "Root\ZakoVDD", [ref]$reboot) | Out-Null
-    Write-Log ("InstallRootDevice succeeded (rebootRequired={0})" -f $reboot)
+    # 5. Create root-enumerated Root\ZakoVDD device node only if pnputil did not already bind one.
+    Start-Sleep -Milliseconds 500
+    $boundDevs = Find-ExistingZakoDevice
+    if ($boundDevs.Count -gt 0) {
+        Write-Log ("pnputil bound existing ZakoVDD device(s): {0}; skipping InstallRootDevice." -f (($boundDevs | ForEach-Object { $_.InstanceId }) -join ", "))
+        Remove-ExtraZakoDevices -Devices $boundDevs
+    } else {
+        Ensure-RootDeviceHelperType
+        $reboot = $false
+        Write-Log "Creating Root\ZakoVDD device node and binding ZakoVDD.inf..."
+        [NNStream.RootDeviceInstaller]::InstallRootDevice($infPath, "Root\ZakoVDD", [ref]$reboot) | Out-Null
+        Write-Log ("InstallRootDevice succeeded (rebootRequired={0})" -f $reboot)
+    }
 
     Start-Sleep -Seconds 1
     $check = Find-ExistingZakoDevice
-    if ($check) {
-        Write-Log ("Verified ZakoVDD device active: {0} (Status={1})" -f $check[0].InstanceId, $check[0].Status)
+    if ($check.Count -gt 0) {
+        Remove-ExtraZakoDevices -Devices $check
+        $verAfter = [string](Get-DevicePropertyData -InstanceId $check[0].InstanceId -KeyName "DEVPKEY_Device_DriverVersion")
+        $stackAfter = @(Get-DevicePropertyData -InstanceId $check[0].InstanceId -KeyName "DEVPKEY_Device_Stack")
+        Write-Log ("Verified ZakoVDD device active: {0} (Status={1}, Version={2}, Stack={3})" -f $check[0].InstanceId, $check[0].Status, $verAfter, ($stackAfter -join ","))
     } else {
         Write-Log "WARNING: ZakoVDD device not immediately visible via Get-PnpDevice; check Device Manager."
     }

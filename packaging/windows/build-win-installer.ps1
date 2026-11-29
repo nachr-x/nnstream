@@ -37,6 +37,9 @@ $requiredFiles = @(
     (Join-Path $DriversRoot "ZakoVDD\ZakoVDD.inf"),
     (Join-Path $DriversRoot "ZakoVDD\ZakoVDD.dll"),
     (Join-Path $DriversRoot "ZakoVDD\ZakoVDD.cat"),
+    (Join-Path $DriversRoot "ZakoVDD-win10\ZakoVDD.inf"),
+    (Join-Path $DriversRoot "ZakoVDD-win10\ZakoVDD.dll"),
+    (Join-Path $DriversRoot "ZakoVDD-win10\ZakoVDD.cat"),
     (Join-Path $DriversRoot "ViGEmBus\ViGEmBus_1.22.0_x64_x86_arm64.exe")
 )
 foreach ($f in $requiredFiles) {

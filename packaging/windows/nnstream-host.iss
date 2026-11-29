@@ -65,6 +65,9 @@ Source: "vdd_settings.template.xml"; DestDir: "{app}\drivers\ZakoVDD"; Flags: ig
 Source: "{#DriversRoot}\ZakoVDD\ZakoVDD.inf"; DestDir: "{app}\drivers\ZakoVDD"; Flags: ignoreversion; Components: zakovdd
 Source: "{#DriversRoot}\ZakoVDD\ZakoVDD.dll"; DestDir: "{app}\drivers\ZakoVDD"; Flags: ignoreversion; Components: zakovdd
 Source: "{#DriversRoot}\ZakoVDD\ZakoVDD.cat"; DestDir: "{app}\drivers\ZakoVDD"; Flags: ignoreversion; Components: zakovdd
+Source: "{#DriversRoot}\ZakoVDD-win10\ZakoVDD.inf"; DestDir: "{app}\drivers\ZakoVDD-win10"; Flags: ignoreversion; Components: zakovdd
+Source: "{#DriversRoot}\ZakoVDD-win10\ZakoVDD.dll"; DestDir: "{app}\drivers\ZakoVDD-win10"; Flags: ignoreversion; Components: zakovdd
+Source: "{#DriversRoot}\ZakoVDD-win10\ZakoVDD.cat"; DestDir: "{app}\drivers\ZakoVDD-win10"; Flags: ignoreversion; Components: zakovdd
 Source: "{#DriversRoot}\ViGEmBus\ViGEmBus_1.22.0_x64_x86_arm64.exe"; DestDir: "{app}\drivers\ViGEmBus"; Flags: ignoreversion; Components: vigembus
 
 [Icons]

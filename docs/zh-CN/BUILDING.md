@@ -41,7 +41,8 @@ clang++ -std=c++20 -O2 -Ishared/include \
 - **GPU 编码头文件**（AMF / Intel oneVPL / NVIDIA nv-codec-headers）：`host-win/CMakeLists.txt` 优先读取本地 `third_party/`，本地不存在且联网时自动通过 CMake `FetchContent` 拉取。
 - **ViGEmClient（可选，手柄透传）**：同样优先读取本地 `third_party/ViGEmClient/`，本地不存在且联网时自动通过 CMake `FetchContent` 从 [ViGEmClient](https://github.com/nefarius/ViGEmClient) 拉取；离线或无需手柄支持时可传入 `-DNN_ENABLE_VIGEM=OFF`（或 `-DNN_FETCH_VIGEM=OFF`）自动降级为无手柄编译。
 - **预编译驱动文件（不走 CMake 拉取；仅打包 Inno Setup 安装器需要，单独编译 `nnstream-host.exe` 无需准备）**：
-  - `third_party/drivers/ZakoVDD/{ZakoVDD.inf, ZakoVDD.dll, ZakoVDD.cat}`：放置 WHQL 签名的 ZakoVDD / [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) 驱动文件
+  - `third_party/drivers/ZakoVDD/{ZakoVDD.inf, ZakoVDD.dll, ZakoVDD.cat}`：Windows 11 版 [ZakoVDD](https://github.com/qiin2333/zako-vdd/releases) 驱动（`v0.18.2+`）
+  - `third_party/drivers/ZakoVDD-win10/{ZakoVDD.inf, ZakoVDD.dll, ZakoVDD.cat}`：Windows 10 专用版 [ZakoVDD](https://github.com/qiin2333/zako-vdd/releases) 驱动（`v0.15.10+`，`win10` 分支）
   - `third_party/drivers/ViGEmBus/ViGEmBus_1.22.0_x64_x86_arm64.exe`：从 [ViGEmBus Releases](https://github.com/nefarius/ViGEmBus/releases) 手动下载放入
 
 ### 3.2 编译 Release 可执行文件

@@ -41,7 +41,8 @@ clang++ -std=c++20 -O2 -Ishared/include \
 - **GPU encoder headers** (AMD AMF, Intel oneVPL, NVIDIA nv-codec-headers): `host-win/CMakeLists.txt` checks `third_party/` first and automatically falls back to CMake `FetchContent` when online.
 - **ViGEmClient (optional, gamepad passthrough)**: checks `third_party/ViGEmClient/` first and automatically falls back to CMake `FetchContent` from [ViGEmClient](https://github.com/nefarius/ViGEmClient) when online. Pass `-DNN_ENABLE_VIGEM=OFF` (or `-DNN_FETCH_VIGEM=OFF` offline) to build cleanly without gamepad injection.
 - **Pre-built driver payloads (not fetched by CMake; required only for building the Inno Setup installer, not for compiling `nnstream-host.exe`)**:
-  - `third_party/drivers/ZakoVDD/{ZakoVDD.inf, ZakoVDD.dll, ZakoVDD.cat}` — WHQL-signed ZakoVDD / [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) package
+  - `third_party/drivers/ZakoVDD/{ZakoVDD.inf, ZakoVDD.dll, ZakoVDD.cat}` — Windows 11 [ZakoVDD](https://github.com/qiin2333/zako-vdd/releases) package (`v0.18.2+`)
+  - `third_party/drivers/ZakoVDD-win10/{ZakoVDD.inf, ZakoVDD.dll, ZakoVDD.cat}` — Windows 10 [ZakoVDD](https://github.com/qiin2333/zako-vdd/releases) package (`v0.15.10+`, `win10` branch)
   - `third_party/drivers/ViGEmBus/ViGEmBus_1.22.0_x64_x86_arm64.exe` — download from [ViGEmBus Releases](https://github.com/nefarius/ViGEmBus/releases)
 
 ### 3.2 Compile Release Binary
