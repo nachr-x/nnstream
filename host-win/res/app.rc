@@ -1,11 +1,12 @@
 #include <winver.h>
+#include "nnstream_version.h"
 
 // Application icon (resource ID 1 is used by Windows Explorer / Start Menu / Taskbar as the primary exe icon)
 1 ICON "nnstream.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION NN_APP_VERSION_MAJOR,NN_APP_VERSION_MINOR,NN_APP_VERSION_PATCH,0
+ PRODUCTVERSION NN_APP_VERSION_MAJOR,NN_APP_VERSION_MINOR,NN_APP_VERSION_PATCH,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -18,11 +19,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "nnStream"
             VALUE "FileDescription", "nnStream LAN Game & Desktop Streaming Host"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", NN_APP_VERSION_FILE_STR
             VALUE "InternalName", "nnstream-host"
             VALUE "OriginalFilename", "nnstream-host.exe"
             VALUE "ProductName", "nnStream"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", NN_APP_VERSION_STR
         END
     END
     BLOCK "VarFileInfo"

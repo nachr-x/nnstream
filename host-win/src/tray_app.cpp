@@ -1,5 +1,6 @@
 #include "tray_app.hpp"
 #include "host_ipc.hpp"
+#include "nnstream_version.h"
 #include "service_host.hpp"
 
 #include <windows.h>
@@ -453,7 +454,10 @@ private:
         nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid_.uCallbackMessage = kTrayCallbackMsg;
         nid_.hIcon = icon_idle_;
-        wcsncpy_s(nid_.szTip, Tr(L"nnStream 串流服务端", L"nnStream Streaming Host"), _TRUNCATE);
+        wcsncpy_s(nid_.szTip,
+                  Tr(L"nnStream v" NN_APP_VERSION_WSTR L" · 串流服务端",
+                     L"nnStream v" NN_APP_VERSION_WSTR L" · Streaming Host"),
+                  _TRUNCATE);
         Shell_NotifyIconW(NIM_ADD, &nid_);
         nid_.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &nid_);
@@ -503,7 +507,8 @@ private:
             wchar_t buf[128]{};
             std::swprintf(buf,
                           std::size(buf),
-                          Tr(L"nnStream · 串流中 %ux%u@%uHz%ls", L"nnStream · Streaming %ux%u@%uHz%ls"),
+                          Tr(L"nnStream v" NN_APP_VERSION_WSTR L" · 串流中 %ux%u@%uHz%ls",
+                             L"nnStream v" NN_APP_VERSION_WSTR L" · Streaming %ux%u@%uHz%ls"),
                           snap_.width,
                           snap_.height,
                           snap_.fps,
@@ -511,11 +516,13 @@ private:
             tip = buf;
         } else if (service_running_) {
             visual = TrayVisualState::Idle;
-            tip = std::wstring(Tr(L"nnStream · 等待连接 (", L"nnStream · Ready (")) +
+            tip = std::wstring(Tr(L"nnStream v" NN_APP_VERSION_WSTR L" · 等待连接 (",
+                                  L"nnStream v" NN_APP_VERSION_WSTR L" · Ready (")) +
                   Utf8ToWide(cached_local_ip_) + L":48990)";
         } else {
             visual = TrayVisualState::Stopped;
-            tip = Tr(L"nnStream · 服务已停止", L"nnStream · Service Stopped");
+            tip = Tr(L"nnStream v" NN_APP_VERSION_WSTR L" · 服务已停止",
+                     L"nnStream v" NN_APP_VERSION_WSTR L" · Service Stopped");
         }
 
         if (tray_added_) {
@@ -549,6 +556,7 @@ private:
         if (!menu) return;
 
         // Status header lines (minimal, clean)
+        AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, L"nnStream v" NN_APP_VERSION_WSTR);
         std::wstring status_line;
         if (has_worker_snap_ && snap_.streaming) {
             wchar_t buf[128]{};

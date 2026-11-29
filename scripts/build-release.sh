@@ -96,7 +96,7 @@ $vswhere = "${{env:ProgramFiles(x86)}}\\Microsoft Visual Studio\\Installer\\vswh
 $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (-not $vsPath) {{ throw 'Visual Studio C++ tools not found' }}
 $vcvars = Join-Path $vsPath 'VC\\Auxiliary\\Build\\vcvars64.bat'
-cmd.exe /c "`"$vcvars`" && cmake -S C:\\nnStream\\host-win -B C:\\nnStream\\host-win\\build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build C:\\nnStream\\host-win\\build"
+cmd.exe /c "`"$vcvars`" && cmake -S C:\\nnStream\\host-win -B C:\\nnStream\\host-win\\build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNN_APP_VERSION={ver} && cmake --build C:\\nnStream\\host-win\\build"
 if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}
 & 'C:\\nnStream\\packaging\\windows\\build-win-installer.ps1' -AppVersion '{ver}'
 """

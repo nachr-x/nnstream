@@ -7,6 +7,7 @@
 #include "net_server.hpp"
 #include "nnstream/protocol.hpp"
 #include "nnstream/video_packetizer.hpp"
+#include "nnstream_version.h"
 #include "service_host.hpp"
 #include "tray_app.hpp"
 
@@ -621,6 +622,7 @@ int RunWorkerMode(bool redirect_to_log) {
     }
     std::cout << std::unitbuf;
     std::cerr << std::unitbuf;
+    std::cout << "=== nnStream Host v" << NN_APP_VERSION_STR << " started ===\n";
 
     // Required by IDXGIOutput5::DuplicateOutput1 and accurate SendInput coordinates on scaled displays.
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

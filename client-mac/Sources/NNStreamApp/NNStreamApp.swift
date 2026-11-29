@@ -828,6 +828,7 @@ struct ContentView: View {
                         }
                         .menuStyle(.borderlessButton)
                         .fixedSize()
+                        .focusEffectDisabled()
                         .help(l10n.languageTooltip)
 
                         Text(session.statusMessage)

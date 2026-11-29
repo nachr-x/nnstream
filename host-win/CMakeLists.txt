@@ -1,6 +1,22 @@
 cmake_minimum_required(VERSION 3.20)
 project(nnstream_host LANGUAGES CXX)
 
+set(NN_APP_VERSION "0.2.2" CACHE STRING "nnStream host version string")
+if(NN_APP_VERSION MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)")
+    set(NN_APP_VERSION_MAJOR "${CMAKE_MATCH_1}")
+    set(NN_APP_VERSION_MINOR "${CMAKE_MATCH_2}")
+    set(NN_APP_VERSION_PATCH "${CMAKE_MATCH_3}")
+else()
+    set(NN_APP_VERSION_MAJOR "0")
+    set(NN_APP_VERSION_MINOR "0")
+    set(NN_APP_VERSION_PATCH "0")
+endif()
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/res/nnstream_version.h.in"
+    "${CMAKE_BINARY_DIR}/generated/nnstream_version.h"
+    @ONLY
+)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -115,7 +131,11 @@ add_executable(nnstream-host WIN32
     res/app.rc
 )
 set_source_files_properties(res/app.rc PROPERTIES
-    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/res/nnstream.ico"
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/res/nnstream.ico;${CMAKE_BINARY_DIR}/generated/nnstream_version.h"
+)
+
+target_include_directories(nnstream-host PRIVATE
+    "${CMAKE_BINARY_DIR}/generated"
 )
 
 target_link_libraries(nnstream-host PRIVATE
