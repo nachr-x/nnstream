@@ -75,8 +75,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let session = session, session.isConnected {
-            session.disconnect(forceRestoreDisplay: true)
+        if let session = session {
+            session.stopWakeMonitoring(clearStatus: true)
+            if session.isConnected {
+                session.disconnect(forceRestoreDisplay: true)
+            }
         }
         removeWindowObservers()
     }
@@ -920,6 +923,45 @@ struct ContentView: View {
                                     .disabled(session.isConnecting || session.hostAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                                 }
                             }
+
+                            HStack(spacing: 16) {
+                                Text(l10n.labelMacAddress)
+                                    .frame(width: labelWidth, alignment: .leading)
+                                HStack(spacing: 12) {
+                                    TextField(l10n.macPlaceholder, text: $session.macAddress)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(.body, design: .monospaced))
+                                        .frame(maxWidth: .infinity)
+                                        .disabled(session.isConnecting || session.isWakingSelectedDevice)
+
+                                    if session.isWakingSelectedDevice {
+                                        Button(l10n.wolStopButton) {
+                                            appDelegate.clearTextFocus()
+                                            session.stopWakeMonitoring(clearStatus: true)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.regular)
+                                        .focusEffectDisabled()
+                                    } else {
+                                        Button(l10n.wolWakeButton) {
+                                            appDelegate.clearTextFocus()
+                                            session.wakeDevice(id: session.selectedDeviceId)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.regular)
+                                        .focusEffectDisabled()
+                                        .disabled(session.isConnecting || DeviceProfile.normalizeMacAddress(session.macAddress) == nil)
+                                    }
+                                }
+                            }
+
+                            if session.visibleWakePhaseForSelectedDevice != .idle {
+                                HStack(spacing: 16) {
+                                    Color.clear
+                                        .frame(width: labelWidth, height: 1)
+                                    wakeStatusRow(phase: session.visibleWakePhaseForSelectedDevice)
+                                }
+                            }
                         }
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1209,6 +1251,12 @@ struct ContentView: View {
             }
             .disabled(session.isConnecting || device.trimmedHost.isEmpty)
 
+            Button(l10n.deviceContextWake) {
+                appDelegate.clearTextFocus()
+                session.wakeDevice(id: device.id)
+            }
+            .disabled(session.isConnecting || device.normalizedMacAddress == nil)
+
             Divider()
 
             Button(l10n.deviceContextDuplicate) {
@@ -1222,6 +1270,96 @@ struct ContentView: View {
                 appDelegate.confirmDeleteDevice(device)
             }
             .disabled(session.isConnecting || session.devices.count <= 1)
+        }
+    }
+
+    @ViewBuilder
+    private func wakeStatusRow(phase: WakePhase) -> some View {
+        let message: String = {
+            switch phase {
+            case .idle:
+                return ""
+            case .sending:
+                return l10n.wolSending
+            case .waitingForHost(let sec):
+                return l10n.wolWaiting(sec)
+            case .hostNetworkAlive(let sec):
+                return l10n.wolHostNetworkAlive(sec)
+            case .online(let sec):
+                return l10n.wolOnline(sec)
+            case .sentNoHost:
+                return l10n.wolSentNoHost
+            case .timeoutOffline(let totalSec):
+                return l10n.wolTimeoutOffline(totalSec)
+            case .timeoutServiceClosed(let totalSec):
+                return l10n.wolTimeoutServiceClosed(totalSec)
+            case .failed(let msg):
+                return msg
+            }
+        }()
+
+        if phase != .idle {
+            HStack(spacing: 8) {
+                switch phase {
+                case .sending, .waitingForHost, .hostNetworkAlive:
+                    ProgressView()
+                        .controlSize(.small)
+                case .online:
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.green)
+                case .sentNoHost:
+                    Image(systemName: "paperplane.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.blue)
+                case .timeoutOffline, .timeoutServiceClosed, .failed:
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.orange)
+                case .idle:
+                    EmptyView()
+                }
+
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(wakeMessageColor(for: phase))
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: 4)
+
+                if !phase.isInProgress {
+                    Button {
+                        appDelegate.clearTextFocus()
+                        session.stopWakeMonitoring(clearStatus: true)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .focusEffectDisabled()
+                    .help(l10n.wolDismissTooltip)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.65))
+            )
+        }
+    }
+
+    private func wakeMessageColor(for phase: WakePhase) -> Color {
+        switch phase {
+        case .online:
+            return .primary
+        case .hostNetworkAlive:
+            return .blue
+        default:
+            return .secondary
         }
     }
 }

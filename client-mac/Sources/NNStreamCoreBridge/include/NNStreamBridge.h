@@ -35,6 +35,12 @@ typedef struct {
     bool hasVigemDriver;
 } NNServerCapabilitiesC;
 
+typedef NS_ENUM(NSInteger, NNHostProbeStatus) {
+    NNHostProbeStatusUnreachable = 0,
+    NNHostProbeStatusNetworkAlivePortClosed = 1,
+    NNHostProbeStatusServiceReady = 2,
+};
+
 typedef void (^NNVideoFrameHandler)(uint32_t frameId,
                                     NSData *annexBData,
                                     uint64_t captureTsUs,
@@ -91,6 +97,14 @@ typedef void (^NNDisconnectHandler)(NSString *reason);
 + (BOOL)sendForceRestoreDisplayToHost:(NSString *)host
                           controlPort:(uint16_t)controlPort
                             timeoutMs:(int)timeoutMs;
+
++ (nullable NSString *)lookupArpMacForHost:(NSString *)host;
++ (BOOL)sendWakeOnLanToMac:(NSString *)macAddress
+                  hostHint:(nullable NSString *)hostHint
+                     error:(NSError * _Nullable * _Nullable)outError;
++ (NNHostProbeStatus)probeHost:(NSString *)host
+                   controlPort:(uint16_t)controlPort
+                     timeoutMs:(int)timeoutMs;
 
 // High-priority UDP input senders (non-blocking)
 - (void)sendMouseAbsX:(uint16_t)normX y:(uint16_t)normY;

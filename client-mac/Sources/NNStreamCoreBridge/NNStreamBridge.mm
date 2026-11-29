@@ -6,18 +6,27 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <net/if_dl.h>
+#include <net/route.h>
 #include <netdb.h>
+#include <netinet/if_ether.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -138,6 +147,69 @@ bool ResolveIpv4Address(const char *hostStr, uint16_t port, sockaddr_in &outAddr
     }
     std::memcpy(&outAddr.sin_addr, he->h_addr_list[0], sizeof(in_addr));
     return true;
+}
+
+bool IsValidUnicastMac(const uint8_t mac[6]) {
+    bool allZero = true;
+    bool allBroadcast = true;
+    for (int i = 0; i < 6; ++i) {
+        if (mac[i] != 0x00) allZero = false;
+        if (mac[i] != 0xFF) allBroadcast = false;
+    }
+    if (allZero || allBroadcast) {
+        return false;
+    }
+    // Reject multicast / group bit on the first octet.
+    return (mac[0] & 0x01) == 0;
+}
+
+int HexNibble(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+    if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+    return -1;
+}
+
+bool ParseMacBytes(const char *str, uint8_t outMac[6]) {
+    if (!str) return false;
+    while (*str && std::isspace(static_cast<unsigned char>(*str))) {
+        ++str;
+    }
+    std::string trimmed(str);
+    while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back()))) {
+        trimmed.pop_back();
+    }
+
+    char hex[12]{};
+    if (trimmed.size() == 12) {
+        for (size_t i = 0; i < 12; ++i) {
+            if (HexNibble(trimmed[i]) < 0) return false;
+            hex[i] = trimmed[i];
+        }
+    } else if (trimmed.size() == 17) {
+        const char sep = trimmed[2];
+        if (sep != ':' && sep != '-') return false;
+        size_t h = 0;
+        for (size_t i = 0; i < 17; ++i) {
+            if (i % 3 == 2) {
+                if (trimmed[i] != sep) return false;
+            } else {
+                if (HexNibble(trimmed[i]) < 0) return false;
+                hex[h++] = trimmed[i];
+            }
+        }
+    } else {
+        return false;
+    }
+
+    for (size_t i = 0; i < 6; ++i) {
+        outMac[i] = static_cast<uint8_t>((HexNibble(hex[i * 2]) << 4) | HexNibble(hex[i * 2 + 1]));
+    }
+    return IsValidUnicastMac(outMac);
+}
+
+size_t RouteRoundUp(size_t len) {
+    return len > 0 ? (1 + ((len - 1) | (sizeof(uint32_t) - 1))) : sizeof(uint32_t);
 }
 
 nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
@@ -716,6 +788,276 @@ static NSString *LocText(NSString *zh, NSString *en) {
     }
     close(fd);
     return sent ? YES : NO;
+}
+
++ (nullable NSString *)lookupArpMacForHost:(NSString *)host {
+    const char *hostStr = [host UTF8String];
+    sockaddr_in targetAddr{};
+    if (!ResolveIpv4Address(hostStr, 0, targetAddr)) {
+        return nil;
+    }
+
+    int mib[6] = {CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_LLINFO};
+    size_t needed = 0;
+    std::vector<uint8_t> buf;
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (sysctl(mib, 6, nullptr, &needed, nullptr, 0) < 0 || needed == 0) {
+            return nil;
+        }
+        buf.resize(needed + (attempt == 0 ? 0 : 1024));
+        size_t actual = buf.size();
+        if (sysctl(mib, 6, buf.data(), &actual, nullptr, 0) == 0) {
+            needed = actual;
+            break;
+        }
+        if (errno != ENOMEM || attempt == 1) {
+            return nil;
+        }
+    }
+
+    const uint8_t *ptr = buf.data();
+    const uint8_t *end = buf.data() + needed;
+    while (ptr + sizeof(rt_msghdr) <= end) {
+        const auto *rtm = reinterpret_cast<const rt_msghdr *>(ptr);
+        if (rtm->rtm_msglen < sizeof(rt_msghdr) || ptr + rtm->rtm_msglen > end) {
+            break;
+        }
+        const uint8_t *msgEnd = ptr + rtm->rtm_msglen;
+        ptr += rtm->rtm_msglen;
+
+        if ((rtm->rtm_addrs & (RTA_DST | RTA_GATEWAY)) != (RTA_DST | RTA_GATEWAY)) {
+            continue;
+        }
+
+        const uint8_t *saPtr = reinterpret_cast<const uint8_t *>(rtm + 1);
+        if (saPtr + sizeof(sockaddr_inarp) > msgEnd) {
+            continue;
+        }
+        const auto *sin = reinterpret_cast<const sockaddr_inarp *>(saPtr);
+        if (sin->sin_family != AF_INET ||
+            sin->sin_len < sizeof(sockaddr_in) ||
+            sin->sin_addr.s_addr != targetAddr.sin_addr.s_addr) {
+            continue;
+        }
+
+        const size_t step = RouteRoundUp(sin->sin_len);
+        const uint8_t *dlPtr = saPtr + step;
+        if (dlPtr + offsetof(sockaddr_dl, sdl_data) > msgEnd) {
+            continue;
+        }
+        const auto *sdl = reinterpret_cast<const sockaddr_dl *>(dlPtr);
+        if (sdl->sdl_family != AF_LINK || sdl->sdl_alen != 6) {
+            continue;
+        }
+        const size_t neededDlBytes = offsetof(sockaddr_dl, sdl_data) + sdl->sdl_nlen + sdl->sdl_alen;
+        if (dlPtr + neededDlBytes > msgEnd) {
+            continue;
+        }
+
+        const auto *mac = reinterpret_cast<const uint8_t *>(LLADDR(const_cast<sockaddr_dl *>(sdl)));
+        if (!IsValidUnicastMac(mac)) {
+            continue;
+        }
+        return [NSString stringWithFormat:@"%02X:%02X:%02X:%02X:%02X:%02X",
+                                          mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]];
+    }
+
+    return nil;
+}
+
++ (BOOL)sendWakeOnLanToMac:(NSString *)macAddress
+                  hostHint:(nullable NSString *)hostHint
+                     error:(NSError **)outError {
+    uint8_t mac[6]{};
+    if (!ParseMacBytes([macAddress UTF8String], mac)) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"nnStream"
+                                            code:10
+                                        userInfo:@{NSLocalizedDescriptionKey:
+                                            LocText(@"MAC 地址格式无效（示例：AA:BB:CC:DD:EE:FF）",
+                                                    @"Invalid MAC address (e.g. AA:BB:CC:DD:EE:FF)")}];
+        }
+        return NO;
+    }
+
+    // Standard 102-byte Magic Packet: 6x 0xFF + 16x target MAC.
+    uint8_t packet[102]{};
+    std::memset(packet, 0xFF, 6);
+    for (int i = 0; i < 16; ++i) {
+        std::memcpy(packet + 6 + i * 6, mac, 6);
+    }
+
+    bool hasTargetIp = false;
+    uint32_t targetIp = 0;
+    if (hostHint != nil && hostHint.length > 0) {
+        sockaddr_in hintAddr{};
+        if (ResolveIpv4Address([hostHint UTF8String], 0, hintAddr)) {
+            hasTargetIp = true;
+            targetIp = hintAddr.sin_addr.s_addr;
+        }
+    }
+
+    struct LanInterface {
+        unsigned int ifIndex;
+        uint32_t ip;
+        uint32_t mask;
+        uint32_t directedBcast;
+    };
+
+    std::vector<LanInterface> allInterfaces;
+    ifaddrs *ifList = nullptr;
+    if (getifaddrs(&ifList) == 0 && ifList != nullptr) {
+        for (ifaddrs *ifa = ifList; ifa != nullptr; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_name || !ifa->ifa_addr || !ifa->ifa_netmask) continue;
+            if (ifa->ifa_addr->sa_family != AF_INET) continue;
+            if ((ifa->ifa_flags & IFF_UP) == 0) continue;
+            if ((ifa->ifa_flags & IFF_LOOPBACK) != 0) continue;
+            if ((ifa->ifa_flags & IFF_BROADCAST) == 0) continue;
+            if ((ifa->ifa_flags & IFF_POINTOPOINT) != 0) continue;
+
+            const unsigned int ifIndex = if_nametoindex(ifa->ifa_name);
+            if (ifIndex == 0) continue;
+
+            const uint32_t ip = reinterpret_cast<const sockaddr_in *>(ifa->ifa_addr)->sin_addr.s_addr;
+            const uint32_t mask = reinterpret_cast<const sockaddr_in *>(ifa->ifa_netmask)->sin_addr.s_addr;
+            if (ip == 0) continue;
+
+            const uint32_t directedBcast = (ip & mask) | ~mask;
+            allInterfaces.push_back(LanInterface{ifIndex, ip, mask, directedBcast});
+        }
+        freeifaddrs(ifList);
+    }
+
+    if (allInterfaces.empty()) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"nnStream"
+                                            code:11
+                                        userInfo:@{NSLocalizedDescriptionKey:
+                                            LocText(@"未找到可用的局域网物理网卡",
+                                                    @"No active LAN network interface found")}];
+        }
+        return NO;
+    }
+
+    std::vector<LanInterface> selectedInterfaces;
+    if (hasTargetIp) {
+        for (const auto &iface : allInterfaces) {
+            if ((iface.ip & iface.mask) == (targetIp & iface.mask)) {
+                selectedInterfaces.push_back(iface);
+            }
+        }
+    }
+    if (selectedInterfaces.empty()) {
+        selectedInterfaces = allInterfaces;
+    }
+
+    struct SendTarget {
+        unsigned int ifIndex;
+        uint32_t bcastAddr;
+    };
+    std::vector<SendTarget> targets;
+    auto addTarget = [&targets](unsigned int ifIndex, uint32_t addr) {
+        for (const auto &t : targets) {
+            if (t.ifIndex == ifIndex && t.bcastAddr == addr) return;
+        }
+        targets.push_back(SendTarget{ifIndex, addr});
+    };
+    for (const auto &iface : selectedInterfaces) {
+        addTarget(iface.ifIndex, iface.directedBcast);
+        if (iface.directedBcast != htonl(INADDR_BROADCAST)) {
+            addTarget(iface.ifIndex, htonl(INADDR_BROADCAST));
+        }
+    }
+
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) {
+        const int err = errno;
+        if (outError) {
+            NSString *fmt = LocText(@"创建唤醒套接字失败 [%d: %s]", @"Failed to create wake socket [%d: %s]");
+            *outError = [NSError errorWithDomain:@"nnStream"
+                                            code:12
+                                        userInfo:@{NSLocalizedDescriptionKey:
+                                            [NSString stringWithFormat:fmt, err, strerror(err)]}];
+        }
+        return NO;
+    }
+
+    int broadcastEnable = 1;
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &broadcastEnable, sizeof(broadcastEnable));
+
+    int sentCount = 0;
+    int firstErr = 0;
+    for (int burst = 0; burst < 3; ++burst) {
+        if (burst > 0) {
+            usleep(80000);
+        }
+        for (const auto &target : targets) {
+            unsigned int idx = target.ifIndex;
+            setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof(idx));
+
+            sockaddr_in dst{};
+            dst.sin_family = AF_INET;
+            dst.sin_port = htons(9);
+            dst.sin_addr.s_addr = target.bcastAddr;
+
+            ssize_t n = sendto(fd, packet, sizeof(packet), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
+            if (n == static_cast<ssize_t>(sizeof(packet))) {
+                ++sentCount;
+            } else if (firstErr == 0) {
+                firstErr = errno;
+            }
+        }
+    }
+    close(fd);
+
+    if (sentCount == 0) {
+        if (outError) {
+            NSString *msg = nil;
+            if (firstErr == EPERM || firstErr == EACCES || firstErr == EHOSTUNREACH) {
+                msg = LocText(@"发送唤醒包被系统阻止，请检查 macOS「系统设置 → 隐私与安全性 → 本地网络」权限",
+                              @"Wake packet blocked; check macOS System Settings -> Privacy & Security -> Local Network");
+            } else {
+                NSString *fmt = LocText(@"发送唤醒包失败 [%d: %s]", @"Failed to send wake packet [%d: %s]");
+                msg = [NSString stringWithFormat:fmt, firstErr, strerror(firstErr)];
+            }
+            *outError = [NSError errorWithDomain:@"nnStream"
+                                            code:13
+                                        userInfo:@{NSLocalizedDescriptionKey: msg}];
+        }
+        return NO;
+    }
+
+    return YES;
+}
+
++ (NNHostProbeStatus)probeHost:(NSString *)host
+                   controlPort:(uint16_t)controlPort
+                     timeoutMs:(int)timeoutMs {
+    const char *hostStr = [host UTF8String];
+    sockaddr_in tcpAddr{};
+    if (!ResolveIpv4Address(hostStr, controlPort, tcpAddr)) {
+        return NNHostProbeStatusUnreachable;
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) {
+        return NNHostProbeStatusUnreachable;
+    }
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+
+    int connectErr = 0;
+    const bool ok = ConnectTcpWithTimeout(fd, tcpAddr, timeoutMs > 0 ? timeoutMs : 1000, connectErr);
+    close(fd);
+
+    if (ok) {
+        return NNHostProbeStatusServiceReady;
+    }
+    if (connectErr == ECONNREFUSED) {
+        return NNHostProbeStatusNetworkAlivePortClosed;
+    }
+    return NNHostProbeStatusUnreachable;
 }
 
 - (void)sendMouseAbsX:(uint16_t)normX y:(uint16_t)normY {

@@ -92,8 +92,14 @@ struct L10n {
     var deviceCopySuffix: String { t("副本", "Copy") }
     var labelDeviceName: String { t("设备名称", "Device Name") }
     var labelHostAddress: String { t("主机地址", "Host Address") }
+    var labelMacAddress: String { t("MAC 地址", "MAC Address") }
     var deviceNamePlaceholder: String { t("备注名，如 主力台式机（可选）", "Nickname, e.g. Gaming PC (optional)") }
+    var macPlaceholder: String {
+        t("可选，连上后自动获取（如 AA:BB:CC:DD:EE:FF）",
+          "Optional, auto-filled on connect (e.g. AA:BB:CC:DD:EE:FF)")
+    }
     var deviceContextConnect: String { t("连接此设备", "Connect") }
+    var deviceContextWake: String { t("唤醒此设备", "Wake Device") }
     var deviceContextDuplicate: String { t("复制配置", "Duplicate") }
     var deviceContextDelete: String { t("删除设备", "Delete") }
 
@@ -101,6 +107,37 @@ struct L10n {
     var hostPlaceholder: String { t("Windows 局域网 IP (如 192.168.1.100)", "Windows LAN IP (e.g. 192.168.1.100)") }
     var connectButton: String { t("连接并启动串流", "Connect & Stream") }
     var connectingButton: String { t("正在连接...", "Connecting...") }
+    var wolWakeButton: String { t("唤醒", "Wake") }
+    var wolStopButton: String { t("停止", "Stop") }
+    var wolInvalidMac: String {
+        t("MAC 地址格式无效（示例：AA:BB:CC:DD:EE:FF）",
+          "Invalid MAC address (e.g. AA:BB:CC:DD:EE:FF)")
+    }
+    var wolSending: String { t("正在发送唤醒包…", "Sending Wake-on-LAN packet...") }
+    func wolWaiting(_ sec: Int) -> String {
+        isChinese ? "已发送唤醒包，正在检测主机上线… (\(sec)s)" : "Wake packet sent, checking host status... (\(sec)s)"
+    }
+    func wolHostNetworkAlive(_ sec: Int) -> String {
+        isChinese ? "主机已唤醒并响应网络，等待 nnStream 服务就绪… (\(sec)s)" : "Host is awake, waiting for nnStream service... (\(sec)s)"
+    }
+    func wolOnline(_ sec: Int) -> String {
+        isChinese ? "主机已上线，nnStream 服务就绪（用时 \(sec)s）" : "Host is online and nnStream is ready (\(sec)s)"
+    }
+    var wolSentNoHost: String {
+        t("已发送唤醒包（未填写主机地址，无法检测上线状态）",
+          "Wake packet sent (enter host IP to detect online status)")
+    }
+    func wolTimeoutOffline(_ totalSec: Int) -> String {
+        isChinese
+            ? "已发送唤醒包，\(totalSec)s 内未检测到主机上线（请检查 BIOS/网卡 WOL 设置或网线）"
+            : "Wake packet sent, host did not respond within \(totalSec)s (check BIOS/NIC WOL settings or Ethernet)"
+    }
+    func wolTimeoutServiceClosed(_ totalSec: Int) -> String {
+        isChinese
+            ? "主机已开机并响应网络，但 \(totalSec)s 内 nnStream 服务未就绪（端口 48990 未响应）"
+            : "Host is awake, but nnStream service did not respond on port 48990 within \(totalSec)s"
+    }
+    var wolDismissTooltip: String { t("关闭提示", "Dismiss") }
 
     // Quality & performance group
     var groupQuality: String {
