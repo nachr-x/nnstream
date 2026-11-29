@@ -15,6 +15,7 @@ typedef struct {
     bool localCursorEnabled;
     bool audioEnabled;
     bool gamepadEnabled;
+    bool clipboardSyncEnabled;
 } NNStreamConfigC;
 
 typedef struct {
@@ -33,6 +34,7 @@ typedef struct {
 typedef struct {
     bool hasVirtualDisplayDriver;
     bool hasVigemDriver;
+    bool supportsClipboardText;
 } NNServerCapabilitiesC;
 
 typedef NS_ENUM(NSInteger, NNHostProbeStatus) {
@@ -69,6 +71,8 @@ typedef void (^NNDisplayColorInfoHandler)(uint16_t sdrWhiteNits,
                                           uint16_t maxLuminanceNits,
                                           BOOL hdrActive);
 
+typedef void (^NNClipboardTextHandler)(NSString *text);
+
 typedef void (^NNDisconnectHandler)(NSString *reason);
 
 @interface NNStreamClientCore : NSObject
@@ -78,6 +82,7 @@ typedef void (^NNDisconnectHandler)(NSString *reason);
 @property (nonatomic, copy, nullable) NNCursorShapeHandler onCursorShape;
 @property (nonatomic, copy, nullable) NNGamepadRumbleHandler onGamepadRumble;
 @property (nonatomic, copy, nullable) NNDisplayColorInfoHandler onDisplayColorInfo;
+@property (nonatomic, copy, nullable) NNClipboardTextHandler onClipboardText;
 @property (nonatomic, copy, nullable) NNDisconnectHandler onDisconnected;
 
 @property (nonatomic, readonly) BOOL isConnected;
@@ -92,6 +97,7 @@ typedef void (^NNDisconnectHandler)(NSString *reason);
 
 - (void)updateConfig:(NNStreamConfigC)config;
 - (void)requestIdr;
+- (void)sendClipboardText:(NSString *)text;
 - (void)disconnect;
 - (void)disconnectWithForceRestoreDisplay:(BOOL)forceRestoreDisplay;
 + (BOOL)sendForceRestoreDisplayToHost:(NSString *)host

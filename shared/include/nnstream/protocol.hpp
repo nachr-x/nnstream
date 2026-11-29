@@ -13,6 +13,12 @@ inline constexpr uint16_t kDefaultMediaPort = 48991;
 // Conservative MTU payload to guarantee zero IP fragmentation on standard 1500B LAN Ethernet.
 inline constexpr uint16_t kMaxUdpDatagramSize = 1440;
 inline constexpr uint16_t kVideoShardPayloadSize = 1360;
+inline constexpr uint32_t kMaxClipboardTextBytes = 1024u * 1024u; // 1 MB UTF-8 plain text cap
+
+enum CapabilityFlags : uint32_t {
+    kCapNone = 0,
+    kCapClipboardText = 1u << 0,
+};
 
 enum class CodecType : uint8_t {
     Hevc8Bit = 1,
@@ -30,6 +36,7 @@ enum class ControlMsgType : uint16_t {
     GamepadRumble = 8,
     ServerError = 9,
     DisplayColorInfo = 10,
+    ClipboardText = 11,
 };
 
 enum class UdpPacketType : uint8_t {
@@ -67,6 +74,7 @@ enum StreamConfigFlags : uint32_t {
     kConfigAudioEnabled = 1u << 4,
     kConfigGamepadEnabled = 1u << 5,
     kConfigKeepVirtualDisplayOnDisconnect = 1u << 6, // Keep virtual display warm for 5 min after disconnect
+    kConfigClipboardSyncEnabled = 1u << 7,
 };
 
 enum ControlHeaderFlags : uint16_t {

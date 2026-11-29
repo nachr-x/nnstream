@@ -3,7 +3,9 @@
 #include "nnstream/protocol.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -26,6 +28,7 @@ struct ServerCallbacks {
     std::function<void(const nn::proto::MouseWheelPacket&)> on_mouse_wheel;
     std::function<void(const nn::proto::KeyEventPacket&)> on_key;
     std::function<void(const nn::proto::GamepadStatePacket&)> on_gamepad;
+    std::function<void(const std::string&)> on_clipboard_text;
 };
 
 class NetServer {
@@ -45,15 +48,25 @@ public:
     bool SendCursorShape(const nn::proto::CursorShapeHeader& hdr, const std::vector<uint8_t>& bgra_pixels);
     bool SendGamepadRumble(const nn::proto::GamepadRumble& rumble);
     bool SendDisplayColorInfo(const nn::proto::DisplayColorInfo& info);
+    bool SendClipboardText(const std::string& utf8_text);
 
     bool HasConnectedClient() const { return client_connected_.load(); }
+    bool ClientSupportsClipboardText() const {
+        return (client_capabilities_.load() & nn::proto::kCapClipboardText) != 0;
+    }
     std::string ConnectedClientIp() const;
     // Queries the Windows outgoing network interface MTU for the currently connected client.
     // Returns 1500 if unavailable.
     uint32_t QueryClientRouteMtu() const;
 
 private:
+    struct QueuedControlMsg {
+        nn::proto::ControlMsgType type;
+        std::vector<uint8_t> payload;
+    };
+
     void TcpAcceptLoop();
+    void TcpSendLoop();
     void HandleTcpClient(SOCKET client_sock, const sockaddr_in& client_addr);
     void UdpRecvLoop();
     static bool RecvAll(SOCKET sock, void* buf, size_t len);
@@ -61,12 +74,21 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> client_connected_{false};
+    std::atomic<uint32_t> client_capabilities_{0};
 
     SOCKET tcp_listen_sock_ = INVALID_SOCKET;
-    SOCKET tcp_client_sock_ = INVALID_SOCKET;
+    std::atomic<SOCKET> tcp_client_sock_{INVALID_SOCKET};
     SOCKET udp_sock_ = INVALID_SOCKET;
 
     std::mutex tcp_send_mutex_;
+    std::condition_variable tcp_send_cv_;
+    std::condition_variable tcp_send_done_cv_;
+    std::deque<QueuedControlMsg> priority_send_queue_;
+    bool has_pending_clipboard_ = false;
+    std::string pending_clipboard_;
+    uint64_t tcp_session_gen_ = 0;
+    bool tcp_sending_ = false;
+
     mutable std::mutex client_udp_mutex_;
     sockaddr_in client_udp_addr_{};
     bool has_client_udp_addr_ = false;
@@ -77,6 +99,7 @@ private:
     ServerCallbacks callbacks_{};
 
     std::thread tcp_thread_;
+    std::thread tcp_send_thread_;
     std::thread udp_thread_;
 };
 

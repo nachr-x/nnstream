@@ -57,6 +57,7 @@ struct L10n {
     var menuShowHud: String { t("显示左上角性能角标", "Show Performance Pill") }
     var menuShowStats: String { t("查看详细串流指标", "Show Stream Statistics") }
     var menuRequestIdr: String { t("强制刷新关键帧 (IDR)", "Request Keyframe (IDR)") }
+    var menuClipboardSync: String { t("双向剪贴板同步", "Bidirectional Clipboard Sync") }
     var menuOpenLog: String { t("打开运行日志", "Open Log File") }
     var menuDisconnect: String { t("断开远程连接", "Disconnect") }
     var menuCloseWindow: String { t("关闭窗口", "Close Window") }
@@ -192,6 +193,10 @@ struct L10n {
     var toggleSwapCmdCtrl: String {
         t("将 Mac Command 键映射为 Windows Ctrl（日常操作习惯）",
           "Map Mac Command key to Windows Ctrl")
+    }
+    var toggleClipboardSync: String {
+        t("启用双向纯文本剪贴板同步（Mac ↔ Windows）",
+          "Enable bidirectional plain-text clipboard sync (Mac ↔ Windows)")
     }
     var toggleShowHud: String {
         t("串流时默认显示左上角精简性能卡片（点击展开详情，⌥⌘O 开关）",

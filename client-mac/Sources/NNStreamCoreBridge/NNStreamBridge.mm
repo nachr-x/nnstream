@@ -234,6 +234,7 @@ nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
     if (c.localCursorEnabled) cfg.flags |= nn::proto::kConfigLocalCursorEnabled;
     if (c.audioEnabled) cfg.flags |= nn::proto::kConfigAudioEnabled;
     if (c.gamepadEnabled) cfg.flags |= nn::proto::kConfigGamepadEnabled;
+    if (c.clipboardSyncEnabled) cfg.flags |= nn::proto::kConfigClipboardSyncEnabled;
     return cfg;
 }
 
@@ -242,15 +243,16 @@ nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
 @implementation NNStreamClientCore {
     std::atomic<bool> _running;
     std::atomic<bool> _connected;
-    int _tcpFd;
-    int _udpFd;
+    std::atomic<int> _tcpFd;
+    std::atomic<int> _udpFd;
     sockaddr_in _serverUdpAddr;
 
-    std::mutex _tcpSendMutex;
+    std::timed_mutex _tcpSendMutex;
     std::mutex _statsMutex;
     std::atomic<uint32_t> _inputSeq;
     std::atomic<uint32_t> _pingSeq;
     std::atomic<uint64_t> _lastIdrFeedbackUs;
+    std::atomic<uint64_t> _sessionGen;
 
     nn::net::VideoDepacketizer _depacketizer;
     nn::stats::RollingStats _stats;
@@ -258,6 +260,7 @@ nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
     std::thread _tcpRecvThread;
     std::thread _udpRecvThread;
     std::thread _pingThread;
+    dispatch_queue_t _clipboardSendQueue;
 
     NSString *_serverGpuName;
     NNServerCapabilitiesC _serverCapabilities;
@@ -273,8 +276,10 @@ nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
         _inputSeq = 1;
         _pingSeq = 1;
         _lastIdrFeedbackUs = 0;
+        _sessionGen = 0;
+        _clipboardSendQueue = dispatch_queue_create("com.nnstream.clipboard.send", DISPATCH_QUEUE_SERIAL);
         _serverGpuName = @"";
-        _serverCapabilities = {false, false};
+        _serverCapabilities = {false, false, false};
     }
     return self;
 }
@@ -303,25 +308,27 @@ nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
                   flags:(uint16_t)flags
                 payload:(const void *)payload
                  length:(uint32_t)len {
-    std::lock_guard<std::mutex> lock(_tcpSendMutex);
-    if (_tcpFd < 0) return NO;
+    std::lock_guard<std::timed_mutex> lock(_tcpSendMutex);
+    const int fd = _tcpFd.load();
+    if (fd < 0) return NO;
 
     nn::proto::ControlHeader hdr{};
     hdr.magic = nn::proto::kMagic;
     hdr.msg_type = static_cast<uint16_t>(type);
     hdr.flags = flags;
     hdr.payload_len = len;
-    if (!SendAllFd(_tcpFd, &hdr, sizeof(hdr))) {
+    if (!SendAllFd(fd, &hdr, sizeof(hdr))) {
         return NO;
     }
     if (len > 0 && payload != nullptr) {
-        return SendAllFd(_tcpFd, payload, len) ? YES : NO;
+        return SendAllFd(fd, payload, len) ? YES : NO;
     }
     return YES;
 }
 
 - (void)sendUdpPacketType:(nn::proto::UdpPacketType)type payload:(const void *)payload length:(uint16_t)len {
-    if (!_running.load() || _udpFd < 0) return;
+    const int udpFd = _udpFd.load();
+    if (!_running.load() || udpFd < 0) return;
     uint8_t buf[sizeof(nn::proto::UdpHeader) + 256];
     if (len > 256) return;
 
@@ -333,7 +340,7 @@ nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
     if (len > 0 && payload != nullptr) {
         std::memcpy(buf + sizeof(uh), payload, len);
     }
-    sendto(_udpFd,
+    sendto(udpFd,
            buf,
            sizeof(uh) + len,
            0,
@@ -363,6 +370,7 @@ static NSString *LocText(NSString *zh, NSString *en) {
                config:(NNStreamConfigC)config
                 error:(NSError **)outError {
     [self disconnect];
+    _serverCapabilities = {false, false, false};
 
     const char *hostStr = [host UTF8String];
     if (!hostStr || std::strlen(hostStr) == 0) {
@@ -385,8 +393,8 @@ static NSString *LocText(NSString *zh, NSString *en) {
     }
 
     // 1. Open TCP control socket with TCP_NODELAY.
-    _tcpFd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (_tcpFd < 0) {
+    const int tcpFd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (tcpFd < 0) {
         if (outError) {
             *outError = [NSError errorWithDomain:@"nnStream"
                                             code:3
@@ -395,13 +403,12 @@ static NSString *LocText(NSString *zh, NSString *en) {
         return NO;
     }
     int one = 1;
-    setsockopt(_tcpFd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    setsockopt(_tcpFd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    setsockopt(tcpFd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(tcpFd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 
     int connectErr = 0;
-    if (!ConnectTcpWithTimeout(_tcpFd, tcpAddr, 4000, connectErr)) {
-        close(_tcpFd);
-        _tcpFd = -1;
+    if (!ConnectTcpWithTimeout(tcpFd, tcpAddr, 4000, connectErr)) {
+        close(tcpFd);
         if (outError) {
             NSString *hint = nil;
             if (connectErr == EHOSTUNREACH || connectErr == EPERM) {
@@ -428,28 +435,33 @@ static NSString *LocText(NSString *zh, NSString *en) {
     // so unreachable hosts behind a VPN/TUN proxy never hang forever.
     timeval tv{};
     tv.tv_sec = 4;
-    setsockopt(_tcpFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(_tcpFd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(tcpFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(tcpFd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     // 2. Open local UDP socket with 8MB receive buffer for 200Mbps 4K bursts.
-    _udpFd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (_udpFd < 0) {
-        close(_tcpFd);
-        _tcpFd = -1;
+    const int udpFd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (udpFd < 0) {
+        close(tcpFd);
         return NO;
     }
+    _tcpFd.store(tcpFd);
     int bufSize = 8 * 1024 * 1024;
-    setsockopt(_udpFd, SOL_SOCKET, SO_RCVBUF, &bufSize, sizeof(bufSize));
-    setsockopt(_udpFd, SOL_SOCKET, SO_SNDBUF, &bufSize, sizeof(bufSize));
+    setsockopt(udpFd, SOL_SOCKET, SO_RCVBUF, &bufSize, sizeof(bufSize));
+    setsockopt(udpFd, SOL_SOCKET, SO_SNDBUF, &bufSize, sizeof(bufSize));
+    timeval udpTv{};
+    udpTv.tv_sec = 0;
+    udpTv.tv_usec = 50000; // 50ms timeout so _udpRecvThread wakes promptly on disconnect
+    setsockopt(udpFd, SOL_SOCKET, SO_RCVTIMEO, &udpTv, sizeof(udpTv));
 
     sockaddr_in localUdp{};
     localUdp.sin_family = AF_INET;
     localUdp.sin_addr.s_addr = INADDR_ANY;
     localUdp.sin_port = 0; // Ephemeral local UDP port
-    bind(_udpFd, reinterpret_cast<sockaddr *>(&localUdp), sizeof(localUdp));
+    bind(udpFd, reinterpret_cast<sockaddr *>(&localUdp), sizeof(localUdp));
 
     socklen_t localLen = sizeof(localUdp);
-    getsockname(_udpFd, reinterpret_cast<sockaddr *>(&localUdp), &localLen);
+    getsockname(udpFd, reinterpret_cast<sockaddr *>(&localUdp), &localLen);
+    _udpFd.store(udpFd);
     const uint16_t localUdpPort = ntohs(localUdp.sin_port);
 
     _serverUdpAddr = tcpAddr;
@@ -459,6 +471,7 @@ static NSString *LocText(NSString *zh, NSString *en) {
     nn::proto::ClientHello hello{};
     hello.protocol_version = nn::proto::kProtocolVersion;
     hello.client_udp_port = localUdpPort;
+    hello.capabilities = nn::proto::kCapClipboardText;
     std::snprintf(hello.client_name, sizeof(hello.client_name), "nnStream-macOS");
     if (![self sendControlType:nn::proto::ControlMsgType::ClientHello payload:&hello length:sizeof(hello)]) {
         const int sendErr = errno;
@@ -475,14 +488,14 @@ static NSString *LocText(NSString *zh, NSString *en) {
     nn::proto::ControlHeader respHdr{};
     nn::proto::ServerHello srvHello{};
     errno = 0;
-    const bool gotHdr = RecvAllFd(_tcpFd, &respHdr, sizeof(respHdr));
+    const bool gotHdr = RecvAllFd(tcpFd, &respHdr, sizeof(respHdr));
     const int hdrErr = errno;
     const bool validHdr = gotHdr &&
                           respHdr.magic == nn::proto::kMagic &&
                           respHdr.msg_type == static_cast<uint16_t>(nn::proto::ControlMsgType::ServerHello) &&
                           respHdr.payload_len == sizeof(srvHello);
     errno = 0;
-    const bool gotBody = validHdr && RecvAllFd(_tcpFd, &srvHello, sizeof(srvHello));
+    const bool gotBody = validHdr && RecvAllFd(tcpFd, &srvHello, sizeof(srvHello));
     const int bodyErr = errno;
     if (!gotBody) {
         const int recvErr = !gotHdr ? hdrErr : (!validHdr ? 0 : bodyErr);
@@ -507,12 +520,13 @@ static NSString *LocText(NSString *zh, NSString *en) {
 
     // Clear receive timeout only after handshake succeeds so the background control loop blocks cleanly.
     tv.tv_sec = 0;
-    setsockopt(_tcpFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(tcpFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     _serverUdpAddr.sin_port = htons(srvHello.server_udp_port);
     _serverGpuName = [NSString stringWithUTF8String:srvHello.gpu_name] ?: @"Hardware GPU";
     _serverCapabilities.hasVirtualDisplayDriver = srvHello.has_virtual_display_driver != 0;
     _serverCapabilities.hasVigemDriver = srvHello.has_vigem_driver != 0;
+    _serverCapabilities.supportsClipboardText = (srvHello.capabilities & nn::proto::kCapClipboardText) != 0;
 
     _depacketizer.Reset();
     {
@@ -520,6 +534,7 @@ static NSString *LocText(NSString *zh, NSString *en) {
         _stats.Reset();
     }
     _lastIdrFeedbackUs = 0;
+    _sessionGen.fetch_add(1);
     _running = true;
     _connected = true;
 
@@ -536,9 +551,12 @@ static NSString *LocText(NSString *zh, NSString *en) {
         NNStreamClientCore *strong = weakSelf;
         if (!strong) return;
 
+        const int rxUdpFd = strong->_udpFd.load();
+        if (rxUdpFd < 0) return;
+
         std::vector<uint8_t> buf(2048);
         while (strong->_running.load()) {
-            ssize_t n = recv(strong->_udpFd, buf.data(), buf.size(), 0);
+            ssize_t n = recv(rxUdpFd, buf.data(), buf.size(), 0);
             if (n < static_cast<ssize_t>(sizeof(nn::proto::UdpHeader))) {
                 if (!strong->_running.load()) break;
                 continue;
@@ -614,16 +632,19 @@ static NSString *LocText(NSString *zh, NSString *en) {
         NNStreamClientCore *strong = weakSelf;
         if (!strong) return;
 
+        const int rxTcpFd = strong->_tcpFd.load();
+        if (rxTcpFd < 0) return;
+
         while (strong->_running.load()) {
             nn::proto::ControlHeader hdr{};
-            if (!RecvAllFd(strong->_tcpFd, &hdr, sizeof(hdr))) {
+            if (!RecvAllFd(rxTcpFd, &hdr, sizeof(hdr))) {
                 break;
             }
             if (hdr.magic != nn::proto::kMagic || hdr.payload_len > 4 * 1024 * 1024) {
                 break;
             }
             std::vector<uint8_t> payload(hdr.payload_len);
-            if (hdr.payload_len > 0 && !RecvAllFd(strong->_tcpFd, payload.data(), payload.size())) {
+            if (hdr.payload_len > 0 && !RecvAllFd(rxTcpFd, payload.data(), payload.size())) {
                 break;
             }
 
@@ -662,6 +683,18 @@ static NSString *LocText(NSString *zh, NSString *en) {
                 NNDisplayColorInfoHandler handler = strong.onDisplayColorInfo;
                 if (handler) {
                     handler(ci.sdr_white_nits, ci.max_luminance_nits, ci.hdr_active != 0);
+                }
+            } else if (msgType == nn::proto::ControlMsgType::ClipboardText &&
+                       !payload.empty() &&
+                       payload.size() <= nn::proto::kMaxClipboardTextBytes) {
+                NSString *text = [[NSString alloc] initWithBytes:payload.data()
+                                                          length:payload.size()
+                                                        encoding:NSUTF8StringEncoding];
+                if (text != nil && text.length > 0) {
+                    NNClipboardTextHandler handler = strong.onClipboardText;
+                    if (handler) {
+                        handler(text);
+                    }
                 }
             }
         }
@@ -706,33 +739,90 @@ static NSString *LocText(NSString *zh, NSString *en) {
     [self sendControlType:nn::proto::ControlMsgType::RequestIdr payload:nullptr length:0];
 }
 
+- (void)sendClipboardPayload:(NSData *)utf8 forSessionGen:(uint64_t)expectedGen {
+    if (!_connected.load() || _sessionGen.load() != expectedGen) {
+        return;
+    }
+    std::lock_guard<std::timed_mutex> lock(_tcpSendMutex);
+    if (!_connected.load() || _sessionGen.load() != expectedGen) {
+        return;
+    }
+    const int fd = _tcpFd.load();
+    if (fd < 0) {
+        return;
+    }
+
+    nn::proto::ControlHeader hdr{};
+    hdr.magic = nn::proto::kMagic;
+    hdr.msg_type = static_cast<uint16_t>(nn::proto::ControlMsgType::ClipboardText);
+    hdr.flags = nn::proto::kControlFlagNone;
+    hdr.payload_len = static_cast<uint32_t>(utf8.length);
+    if (!SendAllFd(fd, &hdr, sizeof(hdr))) {
+        return;
+    }
+    SendAllFd(fd, utf8.bytes, utf8.length);
+}
+
+- (void)sendClipboardText:(NSString *)text {
+    if (!_connected.load() || !_serverCapabilities.supportsClipboardText || text == nil || text.length == 0) {
+        return;
+    }
+    NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
+    if (utf8 == nil || utf8.length == 0 || utf8.length > nn::proto::kMaxClipboardTextBytes) {
+        return;
+    }
+    const uint64_t expectedGen = _sessionGen.load();
+    __weak NNStreamClientCore *weakSelf = self;
+    dispatch_async(_clipboardSendQueue, ^{
+        NNStreamClientCore *strong = weakSelf;
+        if (!strong) {
+            return;
+        }
+        [strong sendClipboardPayload:utf8 forSessionGen:expectedGen];
+    });
+}
+
 - (void)disconnect {
     [self disconnectWithForceRestoreDisplay:NO];
 }
 
 - (void)disconnectWithForceRestoreDisplay:(BOOL)forceRestoreDisplay {
+    _sessionGen.fetch_add(1);
     if (_connected.exchange(false)) {
         const uint16_t flags = forceRestoreDisplay
                                    ? nn::proto::kControlFlagForceRestoreDisplay
                                    : nn::proto::kControlFlagNone;
-        [self sendControlType:nn::proto::ControlMsgType::StopStream flags:flags payload:nullptr length:0];
-        if (_tcpFd >= 0) {
-            shutdown(_tcpFd, SHUT_WR);
-            // Allow the 12-byte StopStream header + FIN to flush before closing the socket.
-            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        std::unique_lock<std::timed_mutex> sendLock(_tcpSendMutex, std::defer_lock);
+        if (sendLock.try_lock_for(std::chrono::milliseconds(50))) {
+            const int fd = _tcpFd.load();
+            if (fd >= 0) {
+                nn::proto::ControlHeader hdr{};
+                hdr.magic = nn::proto::kMagic;
+                hdr.msg_type = static_cast<uint16_t>(nn::proto::ControlMsgType::StopStream);
+                hdr.flags = flags;
+                hdr.payload_len = 0;
+                SendAllFd(fd, &hdr, sizeof(hdr));
+                shutdown(fd, SHUT_WR);
+            }
+            sendLock.unlock();
+            if (fd >= 0) {
+                // Allow the 12-byte StopStream header + FIN to flush before closing the socket.
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            }
+        } else {
+            // A background clipboard send is stalled in kernel send(); shut down the socket
+            // immediately so the stalled send unblocks instead of freezing the UI for 4 seconds.
+            const int fd = _tcpFd.load();
+            if (fd >= 0) {
+                shutdown(fd, SHUT_RDWR);
+            }
         }
     }
     _running = false;
 
-    if (_tcpFd >= 0) {
-        shutdown(_tcpFd, SHUT_RDWR);
-        close(_tcpFd);
-        _tcpFd = -1;
-    }
-    if (_udpFd >= 0) {
-        shutdown(_udpFd, SHUT_RDWR);
-        close(_udpFd);
-        _udpFd = -1;
+    const int activeTcpFd = _tcpFd.load();
+    if (activeTcpFd >= 0) {
+        shutdown(activeTcpFd, SHUT_RDWR);
     }
 
     if (_tcpRecvThread.joinable() && _tcpRecvThread.get_id() != std::this_thread::get_id()) {
@@ -749,6 +839,18 @@ static NSString *LocText(NSString *zh, NSString *en) {
         _pingThread.join();
     } else if (_pingThread.joinable()) {
         _pingThread.detach();
+    }
+
+    {
+        std::lock_guard<std::timed_mutex> sendLock(_tcpSendMutex);
+        const int fd = _tcpFd.exchange(-1);
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+    const int udpFd = _udpFd.exchange(-1);
+    if (udpFd >= 0) {
+        close(udpFd);
     }
 }
 

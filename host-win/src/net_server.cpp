@@ -1,6 +1,7 @@
 #include "net_server.hpp"
 #include "host_ipc.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <iostream>
@@ -78,18 +79,26 @@ bool NetServer::Start(uint16_t control_port,
     }
 
     running_ = true;
+    tcp_send_thread_ = std::thread(&NetServer::TcpSendLoop, this);
     tcp_thread_ = std::thread(&NetServer::TcpAcceptLoop, this);
     udp_thread_ = std::thread(&NetServer::UdpRecvLoop, this);
     return true;
 }
 
 void NetServer::Stop() {
-    running_ = false;
+    {
+        std::lock_guard<std::mutex> lock(tcp_send_mutex_);
+        running_ = false;
+        priority_send_queue_.clear();
+        has_pending_clipboard_ = false;
+        pending_clipboard_.clear();
+    }
     client_connected_ = false;
+    client_capabilities_ = 0;
 
-    if (tcp_client_sock_ != INVALID_SOCKET) {
-        closesocket(tcp_client_sock_);
-        tcp_client_sock_ = INVALID_SOCKET;
+    const SOCKET active_client = tcp_client_sock_.load();
+    if (active_client != INVALID_SOCKET) {
+        shutdown(active_client, SD_BOTH);
     }
     if (tcp_listen_sock_ != INVALID_SOCKET) {
         closesocket(tcp_listen_sock_);
@@ -100,8 +109,15 @@ void NetServer::Stop() {
         udp_sock_ = INVALID_SOCKET;
     }
 
+    tcp_send_cv_.notify_all();
+    if (tcp_send_thread_.joinable()) tcp_send_thread_.join();
     if (tcp_thread_.joinable()) tcp_thread_.join();
     if (udp_thread_.joinable()) udp_thread_.join();
+
+    const SOCKET leftover = tcp_client_sock_.exchange(INVALID_SOCKET);
+    if (leftover != INVALID_SOCKET) {
+        closesocket(leftover);
+    }
 }
 
 bool NetServer::RecvAll(SOCKET sock, void* buf, size_t len) {
@@ -127,21 +143,119 @@ bool NetServer::SendAll(SOCKET sock, const void* buf, size_t len) {
 }
 
 bool NetServer::SendControlMessage(nn::proto::ControlMsgType type, const void* payload, uint32_t payload_len) {
-    std::lock_guard<std::mutex> lock(tcp_send_mutex_);
-    if (tcp_client_sock_ == INVALID_SOCKET) {
-        return false;
+    {
+        std::lock_guard<std::mutex> lock(tcp_send_mutex_);
+        if (!running_.load() || tcp_client_sock_.load() == INVALID_SOCKET) {
+            return false;
+        }
+
+        if (type == nn::proto::ControlMsgType::ClipboardText) {
+            if (payload_len == 0 || !payload) {
+                return false;
+            }
+            pending_clipboard_.assign(static_cast<const char*>(payload), payload_len);
+            has_pending_clipboard_ = true;
+        } else {
+            if (type == nn::proto::ControlMsgType::CursorShapeUpdate) {
+                priority_send_queue_.erase(
+                    std::remove_if(priority_send_queue_.begin(),
+                                   priority_send_queue_.end(),
+                                   [](const QueuedControlMsg& msg) {
+                                       return msg.type == nn::proto::ControlMsgType::CursorShapeUpdate;
+                                   }),
+                    priority_send_queue_.end());
+            }
+
+            if (priority_send_queue_.size() >= 64) {
+                auto drop_it = std::find_if(priority_send_queue_.begin(),
+                                            priority_send_queue_.end(),
+                                            [](const QueuedControlMsg& msg) {
+                                                return msg.type != nn::proto::ControlMsgType::ServerHello;
+                                            });
+                if (drop_it != priority_send_queue_.end()) {
+                    priority_send_queue_.erase(drop_it);
+                } else {
+                    priority_send_queue_.pop_front();
+                }
+            }
+
+            QueuedControlMsg msg{};
+            msg.type = type;
+            if (payload_len > 0 && payload) {
+                const auto* bytes = static_cast<const uint8_t*>(payload);
+                msg.payload.assign(bytes, bytes + payload_len);
+            }
+            priority_send_queue_.push_back(std::move(msg));
+        }
     }
-    nn::proto::ControlHeader hdr{};
-    hdr.magic = nn::proto::kMagic;
-    hdr.msg_type = static_cast<uint16_t>(type);
-    hdr.payload_len = payload_len;
-    if (!SendAll(tcp_client_sock_, &hdr, sizeof(hdr))) {
-        return false;
-    }
-    if (payload_len > 0 && payload) {
-        return SendAll(tcp_client_sock_, payload, payload_len);
-    }
+    tcp_send_cv_.notify_one();
     return true;
+}
+
+void NetServer::TcpSendLoop() {
+    while (true) {
+        SOCKET sock = INVALID_SOCKET;
+        uint64_t gen = 0;
+        nn::proto::ControlMsgType type{};
+        std::vector<uint8_t> vec_payload;
+        std::string str_payload;
+        bool use_str = false;
+
+        {
+            std::unique_lock<std::mutex> lock(tcp_send_mutex_);
+            tcp_send_cv_.wait(lock, [&]() {
+                return !running_.load() ||
+                       (tcp_client_sock_.load() != INVALID_SOCKET &&
+                        (!priority_send_queue_.empty() || has_pending_clipboard_));
+            });
+            if (!running_.load()) {
+                break;
+            }
+            sock = tcp_client_sock_.load();
+            if (sock == INVALID_SOCKET) {
+                continue;
+            }
+            gen = tcp_session_gen_;
+            if (!priority_send_queue_.empty()) {
+                QueuedControlMsg msg = std::move(priority_send_queue_.front());
+                priority_send_queue_.pop_front();
+                type = msg.type;
+                vec_payload = std::move(msg.payload);
+            } else if (has_pending_clipboard_) {
+                type = nn::proto::ControlMsgType::ClipboardText;
+                str_payload = std::move(pending_clipboard_);
+                pending_clipboard_.clear();
+                has_pending_clipboard_ = false;
+                use_str = true;
+            } else {
+                continue;
+            }
+            tcp_sending_ = true;
+        }
+
+        const void* data_ptr = use_str ? static_cast<const void*>(str_payload.data())
+                                       : static_cast<const void*>(vec_payload.data());
+        const uint32_t data_len = static_cast<uint32_t>(use_str ? str_payload.size() : vec_payload.size());
+
+        nn::proto::ControlHeader hdr{};
+        hdr.magic = nn::proto::kMagic;
+        hdr.msg_type = static_cast<uint16_t>(type);
+        hdr.payload_len = data_len;
+
+        bool ok = SendAll(sock, &hdr, sizeof(hdr));
+        if (ok && data_len > 0 && data_ptr) {
+            ok = SendAll(sock, data_ptr, data_len);
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(tcp_send_mutex_);
+            tcp_sending_ = false;
+            if (!ok && gen == tcp_session_gen_ && tcp_client_sock_.load() == sock) {
+                shutdown(sock, SD_BOTH);
+            }
+        }
+        tcp_send_done_cv_.notify_all();
+    }
 }
 
 bool NetServer::SendCursorShape(const nn::proto::CursorShapeHeader& hdr,
@@ -162,6 +276,16 @@ bool NetServer::SendGamepadRumble(const nn::proto::GamepadRumble& rumble) {
 
 bool NetServer::SendDisplayColorInfo(const nn::proto::DisplayColorInfo& info) {
     return SendControlMessage(nn::proto::ControlMsgType::DisplayColorInfo, &info, sizeof(info));
+}
+
+bool NetServer::SendClipboardText(const std::string& utf8_text) {
+    if (!ClientSupportsClipboardText() || utf8_text.empty() ||
+        utf8_text.size() > nn::proto::kMaxClipboardTextBytes) {
+        return false;
+    }
+    return SendControlMessage(nn::proto::ControlMsgType::ClipboardText,
+                              utf8_text.data(),
+                              static_cast<uint32_t>(utf8_text.size()));
 }
 
 bool NetServer::SendUdpToClient(const uint8_t* data, size_t len) {
@@ -191,6 +315,10 @@ void NetServer::TcpAcceptLoop() {
         }
         int nodelay = 1;
         setsockopt(c, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        DWORD send_timeout_ms = 2000;
+        setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&send_timeout_ms), sizeof(send_timeout_ms));
+        int sndbuf = 1024 * 1024;
+        setsockopt(c, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
         HandleTcpClient(c, client_addr);
     }
 }
@@ -198,8 +326,13 @@ void NetServer::TcpAcceptLoop() {
 void NetServer::HandleTcpClient(SOCKET client_sock, const sockaddr_in& client_addr) {
     {
         std::lock_guard<std::mutex> lock(tcp_send_mutex_);
-        tcp_client_sock_ = client_sock;
+        ++tcp_session_gen_;
+        priority_send_queue_.clear();
+        has_pending_clipboard_ = false;
+        pending_clipboard_.clear();
+        tcp_client_sock_.store(client_sock);
     }
+    client_capabilities_ = 0;
     client_connected_ = true;
 
     char ip_str[INET_ADDRSTRLEN]{};
@@ -230,6 +363,7 @@ void NetServer::HandleTcpClient(SOCKET client_sock, const sockaddr_in& client_ad
                 if (payload.size() == sizeof(nn::proto::ClientHello)) {
                     nn::proto::ClientHello hello{};
                     std::memcpy(&hello, payload.data(), sizeof(hello));
+                    client_capabilities_ = hello.capabilities;
                     {
                         std::lock_guard<std::mutex> lock(client_udp_mutex_);
                         client_udp_addr_ = client_addr;
@@ -269,6 +403,15 @@ void NetServer::HandleTcpClient(SOCKET client_sock, const sockaddr_in& client_ad
                 }
                 break;
             }
+            case nn::proto::ControlMsgType::ClipboardText: {
+                if (!payload.empty() &&
+                    payload.size() <= nn::proto::kMaxClipboardTextBytes &&
+                    callbacks_.on_clipboard_text) {
+                    std::string text(reinterpret_cast<const char*>(payload.data()), payload.size());
+                    callbacks_.on_clipboard_text(text);
+                }
+                break;
+            }
             default:
                 break;
         }
@@ -276,19 +419,28 @@ void NetServer::HandleTcpClient(SOCKET client_sock, const sockaddr_in& client_ad
 
     std::cout << "[NetServer] Client disconnected.\n";
     client_connected_ = false;
+    client_capabilities_ = 0;
     {
         std::lock_guard<std::mutex> lock(client_udp_mutex_);
         has_client_udp_addr_ = false;
         client_tcp_ipv4_ = 0;
         client_ip_.clear();
     }
+    shutdown(client_sock, SD_BOTH);
+    {
+        std::unique_lock<std::mutex> lock(tcp_send_mutex_);
+        ++tcp_session_gen_;
+        priority_send_queue_.clear();
+        has_pending_clipboard_ = false;
+        pending_clipboard_.clear();
+        tcp_send_done_cv_.wait(lock, [&]() { return !tcp_sending_; });
+        if (tcp_client_sock_.load() == client_sock) {
+            tcp_client_sock_.store(INVALID_SOCKET);
+        }
+    }
+    closesocket(client_sock);
     if (callbacks_.on_stop_stream) {
         callbacks_.on_stop_stream(false);
-    }
-    {
-        std::lock_guard<std::mutex> lock(tcp_send_mutex_);
-        closesocket(client_sock);
-        tcp_client_sock_ = INVALID_SOCKET;
     }
 }
 

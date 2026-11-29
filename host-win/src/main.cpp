@@ -1,5 +1,6 @@
 #include "video_encoder.hpp"
 #include "audio_capture.hpp"
+#include "clipboard_sync.hpp"
 #include "display_manager.hpp"
 #include "dxgi_capture.hpp"
 #include "host_ipc.hpp"
@@ -92,6 +93,7 @@ public:
         nn::proto::ServerHello hello{};
         hello.protocol_version = nn::proto::kProtocolVersion;
         hello.server_udp_port = nn::proto::kDefaultMediaPort;
+        hello.capabilities = nn::proto::kCapClipboardText;
         hello.has_virtual_display_driver = display_mgr_.HasVirtualDisplayDriver() ? 1 : 0;
         hello.has_vigem_driver = injector_->HasGamepadDriver() ? 1 : 0;
         std::snprintf(hello.gpu_name, sizeof(hello.gpu_name), "%s", detected_gpu_label.c_str());
@@ -124,9 +126,15 @@ public:
             injector_->InjectKey(p);
         };
         cbs.on_gamepad = [this](const auto& p) { injector_->InjectGamepad(p); };
+        cbs.on_clipboard_text = [this](const std::string& text) { clipboard_sync_.ApplyRemoteText(text); };
+
+        if (!clipboard_sync_.Start([this](const std::string& text) { server_.SendClipboardText(text); })) {
+            std::cerr << "[Host] Warning: ClipboardSync listener failed to initialize; plain-text clipboard sync disabled.\n";
+        }
 
         std::string err;
         if (!server_.Start(nn::proto::kDefaultControlPort, nn::proto::kDefaultMediaPort, hello, std::move(cbs), err)) {
+            clipboard_sync_.Stop();
             std::cerr << "[Host] Failed to start NetServer: " << err << "\n";
             return false;
         }
@@ -173,6 +181,7 @@ public:
     void Stop() {
         StopStream(DisplayStopAction::ImmediateRestore);
         server_.Stop();
+        clipboard_sync_.Stop();
         if (injector_) {
             injector_->Shutdown();
         }
@@ -248,12 +257,16 @@ private:
                 server_.SendUdpToClient(data, len);
             });
         }
+        const bool clip_enabled =
+            ((cfg.flags & nn::proto::kConfigClipboardSyncEnabled) != 0) && server_.ClientSupportsClipboardText();
+        clipboard_sync_.SetEnabled(clip_enabled);
         stream_thread_ = std::thread(&HostApp::StreamLoop, this);
     }
 
     void StopStream(DisplayStopAction display_action = DisplayStopAction::UseConfigPolicy) {
         streaming_ = false;
         active_hdr_ = false;
+        clipboard_sync_.SetEnabled(false);
         audio_capture_.Stop();
         if (injector_) {
             nn::win::SyncThreadToInputDesktop();
@@ -288,17 +301,23 @@ private:
     }
 
     void UpdateConfig(const nn::proto::StreamConfig& cfg) {
-        std::lock_guard<std::mutex> lock(cfg_mutex_);
-        const bool resolution_or_fps_changed =
-            (cfg.width != active_cfg_.width || cfg.height != active_cfg_.height || cfg.fps != active_cfg_.fps ||
-             cfg.codec != active_cfg_.codec);
-        active_cfg_ = cfg;
-        keep_vdd_on_disconnect_ = (cfg.flags & nn::proto::kConfigKeepVirtualDisplayOnDisconnect) != 0;
-        if (resolution_or_fps_changed) {
-            need_pipeline_reinit_ = true;
-        } else {
-            pending_bitrate_kbps_ = cfg.bitrate_kbps;
+        {
+            std::lock_guard<std::mutex> lock(cfg_mutex_);
+            const bool resolution_or_fps_changed =
+                (cfg.width != active_cfg_.width || cfg.height != active_cfg_.height || cfg.fps != active_cfg_.fps ||
+                 cfg.codec != active_cfg_.codec);
+            const bool bitrate_changed = (cfg.bitrate_kbps != active_cfg_.bitrate_kbps);
+            active_cfg_ = cfg;
+            keep_vdd_on_disconnect_ = (cfg.flags & nn::proto::kConfigKeepVirtualDisplayOnDisconnect) != 0;
+            if (resolution_or_fps_changed) {
+                need_pipeline_reinit_ = true;
+            } else if (bitrate_changed) {
+                pending_bitrate_kbps_ = cfg.bitrate_kbps;
+            }
         }
+        const bool clip_enabled =
+            ((cfg.flags & nn::proto::kConfigClipboardSyncEnabled) != 0) && server_.ClientSupportsClipboardText();
+        clipboard_sync_.SetEnabled(clip_enabled);
     }
 
     void StreamLoop() {
@@ -575,6 +594,7 @@ private:
 
     nn::win::DisplayManager display_mgr_;
     nn::win::AudioCapture audio_capture_;
+    nn::win::ClipboardSync clipboard_sync_;
     std::unique_ptr<nn::win::IInputInjector> injector_;
     nn::win::NetServer server_;
     nn::win::StatusSharedMemWriter status_writer_;

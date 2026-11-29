@@ -180,6 +180,9 @@ final class StreamSession: ObservableObject {
     @Published var swapCommandToCtrl: Bool = false {
         didSet { syncCurrentDeviceFromSession() }
     }
+    @Published var clipboardSyncEnabled: Bool = true {
+        didSet { syncCurrentDeviceFromSession() }
+    }
     @Published var showStatsHud: Bool = true {
         didSet { savePref(showStatsHud, forKey: PrefsKey.showStatsHud) }
     }
@@ -187,6 +190,7 @@ final class StreamSession: ObservableObject {
     // Live runtime state
     @Published var isConnected: Bool = false
     @Published var isConnecting: Bool = false
+    @Published var hostSupportsClipboardText: Bool = false
     @Published var wakePhasesByDevice: [UUID: WakePhase] = [:]
     @Published var devicePresenceByDevice: [UUID: DevicePresence] = [:]
     @Published var relativeMouseActive: Bool = false
@@ -201,6 +205,7 @@ final class StreamSession: ObservableObject {
     let gamepadManager = GamepadManager()
     let audioPlayer = AudioPlayer()
     let statusBar = StatusBarController()
+    let clipboardSync = ClipboardSyncManager()
 
     private var decoder: VideoDecoder?
     private var statsTimer: Timer?
@@ -305,6 +310,7 @@ final class StreamSession: ObservableObject {
         localCursorEnabled = device.localCursorEnabled
         gamepadEnabled = device.gamepadEnabled
         swapCommandToCtrl = device.swapCommandToCtrl
+        clipboardSyncEnabled = device.clipboardSyncEnabled
     }
 
     private func syncCurrentDeviceFromSession() {
@@ -330,7 +336,8 @@ final class StreamSession: ObservableObject {
             keepVirtualDisplayOnDisconnect: keepVirtualDisplayOnDisconnect,
             localCursorEnabled: localCursorEnabled,
             gamepadEnabled: gamepadEnabled,
-            swapCommandToCtrl: swapCommandToCtrl
+            swapCommandToCtrl: swapCommandToCtrl,
+            clipboardSyncEnabled: clipboardSyncEnabled
         )
         if current != updated {
             let hostChanged = current.trimmedHost != updated.trimmedHost
@@ -810,7 +817,8 @@ final class StreamSession: ObservableObject {
             keepVirtualDisplayOnDisconnect: keepVirtualDisplayOnDisconnect,
             localCursorEnabled: localCursorEnabled,
             audioEnabled: true,
-            gamepadEnabled: gamepadEnabled
+            gamepadEnabled: gamepadEnabled,
+            clipboardSyncEnabled: clipboardSyncEnabled
         )
     }
 
@@ -877,6 +885,12 @@ final class StreamSession: ObservableObject {
 
         core.onGamepadRumble = { [weak self] idx, large, small in
             self?.gamepadManager.handleRumble(controllerIndex: idx, largeMotor: large, smallMotor: small)
+        }
+
+        core.onClipboardText = { [weak self] text in
+            Task { @MainActor in
+                self?.clipboardSync.applyRemoteText(text)
+            }
         }
 
         core.onDisplayColorInfo = { [weak self] sdrWhiteNits, _, _ in
@@ -952,6 +966,10 @@ final class StreamSession: ObservableObject {
                 self.activeSessionKeepVddOnDisconnect =
                     configC.useVirtualDisplay && configC.keepVirtualDisplayOnDisconnect
                 self.isConnected = true
+                self.hostSupportsClipboardText = self.core.serverCapabilities.supportsClipboardText
+                if self.hostSupportsClipboardText {
+                    self.clipboardSync.start(core: self.core, enabled: self.clipboardSyncEnabled)
+                }
                 self.presenceMissCountByDevice[connectingDeviceId] = 0
                 self.devicePresenceByDevice[connectingDeviceId] = .online
                 self.serverGpuName = self.core.serverGpuName
@@ -983,7 +1001,7 @@ final class StreamSession: ObservableObject {
                         }
                     }
                 }
-                ClientLogger.shared.info("Connected to host GPU='\(self.serverGpuName)' (\(reqW)x\(reqH)@\(reqFps)Hz \(reqBitrate)Mbps)")
+                ClientLogger.shared.info("Connected to host GPU='\(self.serverGpuName)' (\(reqW)x\(reqH)@\(reqFps)Hz \(reqBitrate)Mbps clipboardSupported=\(self.hostSupportsClipboardText) clipboardSync=\(self.clipboardSyncEnabled))")
                 self.statusMessage = self.l10n.statusConnected(
                     gpu: self.serverGpuName,
                     width: reqW,
@@ -1006,8 +1024,17 @@ final class StreamSession: ObservableObject {
     func applyLiveConfig() {
         metalView.swapCommandToCtrl = swapCommandToCtrl
         gamepadManager.setEnabled(gamepadEnabled)
+        clipboardSync.setEnabled(clipboardSyncEnabled && hostSupportsClipboardText)
         if isConnected {
             activeSessionKeepVddOnDisconnect = useVirtualDisplay && keepVirtualDisplayOnDisconnect
+            core.updateConfig(buildConfigC())
+        }
+    }
+
+    func setClipboardSyncEnabledLive(_ enabled: Bool) {
+        clipboardSyncEnabled = enabled
+        clipboardSync.setEnabled(enabled && hostSupportsClipboardText)
+        if isConnected {
             core.updateConfig(buildConfigC())
         }
     }
@@ -1065,6 +1092,8 @@ final class StreamSession: ObservableObject {
         metalView.resetCursorState()
         audioPlayer.stop()
         gamepadManager.detach()
+        clipboardSync.stop()
+        hostSupportsClipboardText = false
         decoder?.invalidate()
         decoder = nil
         isConnected = false

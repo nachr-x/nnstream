@@ -724,6 +724,15 @@ struct NNStreamApp: App {
                 .keyboardShortcut("r", modifiers: [.command, .option])
                 .disabled(!session.isConnected)
 
+                Toggle(
+                    l10n.menuClipboardSync,
+                    isOn: Binding(
+                        get: { session.clipboardSyncEnabled },
+                        set: { session.setClipboardSyncEnabledLive($0) }
+                    )
+                )
+                .disabled(!session.isConnected || !session.hostSupportsClipboardText)
+
                 Divider()
 
                 Button(l10n.menuOpenLog) {
@@ -1132,6 +1141,7 @@ struct ContentView: View {
                             Toggle(l10n.toggleLocalCursor, isOn: $session.localCursorEnabled)
                             Toggle(l10n.toggleGamepad, isOn: $session.gamepadEnabled)
                             Toggle(l10n.toggleSwapCmdCtrl, isOn: $session.swapCommandToCtrl)
+                            Toggle(l10n.toggleClipboardSync, isOn: $session.clipboardSyncEnabled)
                             Toggle(l10n.toggleShowHud, isOn: $session.showStatsHud)
 
                             if !session.gamepadManager.connectedControllerNames.isEmpty {
