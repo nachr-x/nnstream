@@ -109,6 +109,38 @@ enum InputKeyMap {
             return swapCommandToCtrl
                 ? WinKeyMapping(scancode: 0x1D, vk: 0xA3, extended: true)
                 : WinKeyMapping(scancode: 0x5C, vk: 0x5C, extended: true)
+
+        // Navigation & Editing cluster
+        case 0x72: return WinKeyMapping(scancode: 0x52, vk: 0x2D, extended: true) // Insert (macOS kVK_Help)
+        case 0x73: return WinKeyMapping(scancode: 0x47, vk: 0x24, extended: true) // Home
+        case 0x74: return WinKeyMapping(scancode: 0x49, vk: 0x21, extended: true) // PageUp
+        case 0x77: return WinKeyMapping(scancode: 0x4F, vk: 0x23, extended: true) // End
+        case 0x79: return WinKeyMapping(scancode: 0x51, vk: 0x22, extended: true) // PageDown
+        case 0x6E: return WinKeyMapping(scancode: 0x5D, vk: 0x5D, extended: true) // Menu / Application
+
+        // PC System keys (mapped by macOS HID from PC PrintScreen / ScrollLock / Pause)
+        case 0x69: return WinKeyMapping(scancode: 0x37, vk: 0x2C, extended: true)  // PrintScreen (kVK_F13)
+        case 0x6B: return WinKeyMapping(scancode: 0x46, vk: 0x91, extended: false) // ScrollLock (kVK_F14)
+        case 0x71: return WinKeyMapping(scancode: 0x00, vk: 0x13, extended: false) // Pause (kVK_F15; uses VK_PAUSE)
+
+        // Numpad keys
+        case 0x47: return WinKeyMapping(scancode: 0x45, vk: 0x90, extended: true)  // NumLock (kVK_ANSI_KeypadClear)
+        case 0x4B: return WinKeyMapping(scancode: 0x35, vk: 0x6F, extended: true)  // Numpad /
+        case 0x43: return WinKeyMapping(scancode: 0x37, vk: 0x6A, extended: false) // Numpad *
+        case 0x4E: return WinKeyMapping(scancode: 0x4A, vk: 0x6D, extended: false) // Numpad -
+        case 0x45: return WinKeyMapping(scancode: 0x4E, vk: 0x6B, extended: false) // Numpad +
+        case 0x4C: return WinKeyMapping(scancode: 0x1C, vk: 0x0D, extended: true)  // Numpad Enter
+        case 0x41: return WinKeyMapping(scancode: 0x53, vk: 0x6E, extended: false) // Numpad .
+        case 0x52: return WinKeyMapping(scancode: 0x52, vk: 0x60, extended: false) // Numpad 0
+        case 0x53: return WinKeyMapping(scancode: 0x4F, vk: 0x61, extended: false) // Numpad 1
+        case 0x54: return WinKeyMapping(scancode: 0x50, vk: 0x62, extended: false) // Numpad 2
+        case 0x55: return WinKeyMapping(scancode: 0x51, vk: 0x63, extended: false) // Numpad 3
+        case 0x56: return WinKeyMapping(scancode: 0x4B, vk: 0x64, extended: false) // Numpad 4
+        case 0x57: return WinKeyMapping(scancode: 0x4C, vk: 0x65, extended: false) // Numpad 5
+        case 0x58: return WinKeyMapping(scancode: 0x4D, vk: 0x66, extended: false) // Numpad 6
+        case 0x59: return WinKeyMapping(scancode: 0x47, vk: 0x67, extended: false) // Numpad 7
+        case 0x5B: return WinKeyMapping(scancode: 0x48, vk: 0x68, extended: false) // Numpad 8
+        case 0x5C: return WinKeyMapping(scancode: 0x49, vk: 0x69, extended: false) // Numpad 9
         default:
             return nil
         }
