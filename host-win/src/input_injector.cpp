@@ -1,5 +1,8 @@
 #include "input_injector.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <iostream>
 #include <mutex>
 #include <unordered_map>
@@ -52,12 +55,41 @@ public:
 #endif
     }
 
+    void SetDisplayRect(int32_t left, int32_t top, int32_t right, int32_t bottom) override {
+        rect_left_.store(left, std::memory_order_relaxed);
+        rect_top_.store(top, std::memory_order_relaxed);
+        rect_right_.store(right, std::memory_order_relaxed);
+        rect_bottom_.store(bottom, std::memory_order_relaxed);
+    }
+
     void InjectMouseAbs(const nn::proto::MouseMoveAbsPacket& pkt) override {
+        const int32_t left = rect_left_.load(std::memory_order_relaxed);
+        const int32_t top = rect_top_.load(std::memory_order_relaxed);
+        const int32_t right = rect_right_.load(std::memory_order_relaxed);
+        const int32_t bottom = rect_bottom_.load(std::memory_order_relaxed);
+        const int32_t dw = right - left;
+        const int32_t dh = bottom - top;
+
+        const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+
         INPUT in{};
         in.type = INPUT_MOUSE;
-        in.mi.dx = static_cast<LONG>(pkt.norm_x);
-        in.mi.dy = static_cast<LONG>(pkt.norm_y);
-        in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+        if (dw > 1 && dh > 1 && vw > 1 && vh > 1) {
+            const double px = static_cast<double>(left) + (static_cast<double>(pkt.norm_x) / 65535.0) * (dw - 1);
+            const double py = static_cast<double>(top) + (static_cast<double>(pkt.norm_y) / 65535.0) * (dh - 1);
+            const double vnorm_x = std::clamp(((px - static_cast<double>(vx)) * 65535.0) / (vw - 1), 0.0, 65535.0);
+            const double vnorm_y = std::clamp(((py - static_cast<double>(vy)) * 65535.0) / (vh - 1), 0.0, 65535.0);
+            in.mi.dx = static_cast<LONG>(std::lround(vnorm_x));
+            in.mi.dy = static_cast<LONG>(std::lround(vnorm_y));
+            in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        } else {
+            in.mi.dx = static_cast<LONG>(pkt.norm_x);
+            in.mi.dy = static_cast<LONG>(pkt.norm_y);
+            in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+        }
         SendInput(1, &in, sizeof(in));
     }
 
@@ -253,6 +285,10 @@ private:
     PVIGEM_CLIENT vigem_client_ = nullptr;
     PVIGEM_TARGET x360_pad_ = nullptr;
 #endif
+    std::atomic<int32_t> rect_left_{0};
+    std::atomic<int32_t> rect_top_{0};
+    std::atomic<int32_t> rect_right_{0};
+    std::atomic<int32_t> rect_bottom_{0};
     bool has_vigem_ = false;
     RumbleCallback rumble_cb_;
 };

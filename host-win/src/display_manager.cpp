@@ -566,6 +566,15 @@ bool DisplayManager::ApplyStreamDisplay(const DisplayModeRequest& req, std::stri
                                       SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES);
         }
         if (status != ERROR_SUCCESS) {
+            if (created_zako_monitor_) {
+                std::cout << "[DisplayManager] Destroying newly created ZakoVDD monitor after exclusive switch failure.\n";
+                SendZakoVddCommand(L"DESTROYMONITOR");
+                created_zako_monitor_ = false;
+                Sleep(300);
+            }
+            has_saved_topology_ = false;
+            saved_paths_.clear();
+            saved_modes_.clear();
             // Always refresh active_primary_device_ so DXGI captures the real active display instead of a stale GDI name.
             refresh_active_primary();
             out_error = "SetDisplayConfig (exclusive virtual display) failed with code " + std::to_string(status);

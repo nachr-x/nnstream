@@ -26,6 +26,7 @@ public:
     virtual void InjectKey(const nn::proto::KeyEventPacket& pkt) = 0;
     virtual void InjectGamepad(const nn::proto::GamepadStatePacket& pkt) = 0;
     virtual void ReleaseAllKeys() = 0;
+    virtual void SetDisplayRect(int32_t left, int32_t top, int32_t right, int32_t bottom) = 0;
 
     virtual bool HasGamepadDriver() const = 0;
 };

@@ -348,6 +348,10 @@ private:
                 std::cerr << "[Stream] DXGI init failed: " << err << "\n";
                 return false;
             }
+            if (injector_) {
+                const RECT r = capture.DesktopRect();
+                injector_->SetDisplayRect(r.left, r.top, r.right, r.bottom);
+            }
             const uint32_t queried_hz = display_mgr_.QueryActivePrimaryRefreshHz();
             active_display_hz = queried_hz > 0 ? queried_hz : cfg.fps;
             nn::win::EncoderConfig ecfg{};

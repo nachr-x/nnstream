@@ -100,6 +100,7 @@ void DxgiCapture::Shutdown() {
     duplication_.Reset();
     context_.Reset();
     device_.Reset();
+    desktop_rect_ = {};
     last_cursor_visible_ = true;
     cursor_state_synced_ = false;
     last_cursor_poll_us_ = 0;
@@ -123,6 +124,7 @@ bool DxgiCapture::InitDuplication(const std::wstring& target_gdi_device, bool pr
     Microsoft::WRL::ComPtr<IDXGIOutput> fallback_output;
     std::string fallback_adapter_name;
     std::wstring fallback_device_name;
+    RECT fallback_rect{};
     bool fallback_is_primary = false;
 
     for (UINT a = 0;; ++a) {
@@ -151,12 +153,14 @@ bool DxgiCapture::InitDuplication(const std::wstring& target_gdi_device, bool pr
                 fallback_output = output;
                 fallback_adapter_name = WideToUtf8(adesc.Description);
                 fallback_device_name = odesc.DeviceName;
+                fallback_rect = odesc.DesktopCoordinates;
                 fallback_is_primary = is_primary;
             }
-            if (target_gdi_device.empty() || target_gdi_device == odesc.DeviceName) {
+            if (!target_gdi_device.empty() && target_gdi_device == odesc.DeviceName) {
                 chosen_adapter = adapter;
                 chosen_output = output;
                 adapter_name_ = WideToUtf8(adesc.Description);
+                desktop_rect_ = odesc.DesktopCoordinates;
                 break;
             }
         }
@@ -164,11 +168,18 @@ bool DxgiCapture::InitDuplication(const std::wstring& target_gdi_device, bool pr
     }
 
     if ((!chosen_adapter || !chosen_output) && fallback_adapter && fallback_output) {
-        std::cout << "[DXGI] Requested display '" << WideToUtf8(target_gdi_device.c_str())
-                  << "' is not active; falling back to '" << WideToUtf8(fallback_device_name.c_str()) << "'\n";
+        if (target_gdi_device.empty()) {
+            std::cout << "[DXGI] Selected primary desktop display '" << WideToUtf8(fallback_device_name.c_str())
+                      << "' rect=(" << fallback_rect.left << "," << fallback_rect.top
+                      << ")-(" << fallback_rect.right << "," << fallback_rect.bottom << ")\n";
+        } else {
+            std::cout << "[DXGI] Requested display '" << WideToUtf8(target_gdi_device.c_str())
+                      << "' is not active; falling back to '" << WideToUtf8(fallback_device_name.c_str()) << "'\n";
+        }
         chosen_adapter = fallback_adapter;
         chosen_output = fallback_output;
         adapter_name_ = fallback_adapter_name;
+        desktop_rect_ = fallback_rect;
     }
 
     if (!chosen_adapter || !chosen_output) {

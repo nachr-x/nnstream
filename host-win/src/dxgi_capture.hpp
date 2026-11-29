@@ -61,6 +61,7 @@ public:
     uint32_t Width() const { return width_; }
     uint32_t Height() const { return height_; }
     DXGI_FORMAT Format() const { return format_; }
+    RECT DesktopRect() const { return desktop_rect_; }
 
 private:
     bool InitDuplication(const std::wstring& target_gdi_device, bool prefer_hdr, std::string& out_error);
@@ -74,6 +75,7 @@ private:
     std::string adapter_name_;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
+    RECT desktop_rect_{};
     DXGI_FORMAT format_ = DXGI_FORMAT_B8G8R8A8_UNORM;
     bool last_cursor_visible_ = true;
     bool cursor_state_synced_ = false;
