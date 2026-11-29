@@ -70,6 +70,7 @@ private:
     mutable std::mutex client_udp_mutex_;
     sockaddr_in client_udp_addr_{};
     bool has_client_udp_addr_ = false;
+    uint32_t client_tcp_ipv4_ = 0;
     std::string client_ip_;
 
     nn::proto::ServerHello server_hello_{};

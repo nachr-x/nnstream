@@ -206,6 +206,7 @@ void NetServer::HandleTcpClient(SOCKET client_sock, const sockaddr_in& client_ad
     inet_ntop(AF_INET, &client_addr.sin_addr, ip_str, sizeof(ip_str));
     {
         std::lock_guard<std::mutex> lock(client_udp_mutex_);
+        client_tcp_ipv4_ = static_cast<uint32_t>(client_addr.sin_addr.s_addr);
         client_ip_ = ip_str;
     }
     std::cout << "[NetServer] Client connected from " << ip_str << "\n";
@@ -278,6 +279,7 @@ void NetServer::HandleTcpClient(SOCKET client_sock, const sockaddr_in& client_ad
     {
         std::lock_guard<std::mutex> lock(client_udp_mutex_);
         has_client_udp_addr_ = false;
+        client_tcp_ipv4_ = 0;
         client_ip_.clear();
     }
     if (callbacks_.on_stop_stream) {
@@ -362,12 +364,20 @@ void NetServer::UdpRecvLoop() {
             continue;
         }
 
-        // Refresh client UDP endpoint automatically on first incoming packet (handles NAT/ephemeral ports).
+        const bool is_probe_only = (uh.flags & nn::proto::kUdpFlagProbeOnly) != 0;
+
+        // Refresh active client UDP endpoint only for non-probe traffic originating from the connected client's IP.
+        bool from_active_client = false;
         {
             std::lock_guard<std::mutex> lock(client_udp_mutex_);
-            if (client_connected_) {
-                client_udp_addr_ = from;
-                has_client_udp_addr_ = true;
+            if (client_connected_ &&
+                client_tcp_ipv4_ != 0 &&
+                static_cast<uint32_t>(from.sin_addr.s_addr) == client_tcp_ipv4_) {
+                from_active_client = true;
+                if (!is_probe_only) {
+                    client_udp_addr_ = from;
+                    has_client_udp_addr_ = true;
+                }
             }
         }
 
@@ -376,6 +386,7 @@ void NetServer::UdpRecvLoop() {
 
         switch (static_cast<nn::proto::UdpPacketType>(uh.packet_type)) {
             case nn::proto::UdpPacketType::MouseMoveAbs:
+                if (!from_active_client || is_probe_only) break;
                 if (body_len == sizeof(nn::proto::MouseMoveAbsPacket) && callbacks_.on_mouse_abs) {
                     nn::proto::MouseMoveAbsPacket p{};
                     std::memcpy(&p, body, sizeof(p));
@@ -383,6 +394,7 @@ void NetServer::UdpRecvLoop() {
                 }
                 break;
             case nn::proto::UdpPacketType::MouseMoveRel:
+                if (!from_active_client || is_probe_only) break;
                 if (body_len == sizeof(nn::proto::MouseMoveRelPacket) && callbacks_.on_mouse_rel) {
                     nn::proto::MouseMoveRelPacket p{};
                     std::memcpy(&p, body, sizeof(p));
@@ -390,6 +402,7 @@ void NetServer::UdpRecvLoop() {
                 }
                 break;
             case nn::proto::UdpPacketType::MouseButton:
+                if (!from_active_client || is_probe_only) break;
                 if (body_len == sizeof(nn::proto::MouseButtonPacket) && callbacks_.on_mouse_btn) {
                     nn::proto::MouseButtonPacket p{};
                     std::memcpy(&p, body, sizeof(p));
@@ -397,6 +410,7 @@ void NetServer::UdpRecvLoop() {
                 }
                 break;
             case nn::proto::UdpPacketType::MouseWheel:
+                if (!from_active_client || is_probe_only) break;
                 if (body_len == sizeof(nn::proto::MouseWheelPacket) && callbacks_.on_mouse_wheel) {
                     nn::proto::MouseWheelPacket p{};
                     std::memcpy(&p, body, sizeof(p));
@@ -404,6 +418,7 @@ void NetServer::UdpRecvLoop() {
                 }
                 break;
             case nn::proto::UdpPacketType::KeyEvent:
+                if (!from_active_client || is_probe_only) break;
                 if (body_len == sizeof(nn::proto::KeyEventPacket) && callbacks_.on_key) {
                     nn::proto::KeyEventPacket p{};
                     std::memcpy(&p, body, sizeof(p));
@@ -411,6 +426,7 @@ void NetServer::UdpRecvLoop() {
                 }
                 break;
             case nn::proto::UdpPacketType::GamepadState:
+                if (!from_active_client || is_probe_only) break;
                 if (body_len == sizeof(nn::proto::GamepadStatePacket) && callbacks_.on_gamepad) {
                     nn::proto::GamepadStatePacket p{};
                     std::memcpy(&p, body, sizeof(p));
@@ -436,6 +452,7 @@ void NetServer::UdpRecvLoop() {
                 }
                 break;
             case nn::proto::UdpPacketType::VideoFeedback:
+                if (!from_active_client || is_probe_only) break;
                 if (body_len == sizeof(nn::proto::VideoFeedbackPacket)) {
                     nn::proto::VideoFeedbackPacket fb{};
                     std::memcpy(&fb, body, sizeof(fb));

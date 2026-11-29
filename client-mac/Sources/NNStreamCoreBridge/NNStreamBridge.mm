@@ -19,6 +19,7 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -211,6 +212,8 @@ bool ParseMacBytes(const char *str, uint8_t outMac[6]) {
 size_t RouteRoundUp(size_t len) {
     return len > 0 ? (1 + ((len - 1) | (sizeof(uint32_t) - 1))) : sizeof(uint32_t);
 }
+
+std::atomic<uint32_t> gProbeSeq{1};
 
 nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
     nn::proto::StreamConfig cfg{};
@@ -1032,32 +1035,129 @@ static NSString *LocText(NSString *zh, NSString *en) {
 }
 
 + (NNHostProbeStatus)probeHost:(NSString *)host
-                   controlPort:(uint16_t)controlPort
+                     mediaPort:(uint16_t)mediaPort
                      timeoutMs:(int)timeoutMs {
     const char *hostStr = [host UTF8String];
-    sockaddr_in tcpAddr{};
-    if (!ResolveIpv4Address(hostStr, controlPort, tcpAddr)) {
+    sockaddr_in udpAddr{};
+    if (!ResolveIpv4Address(hostStr, mediaPort, udpAddr)) {
         return NNHostProbeStatusUnreachable;
     }
 
-    int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (fd < 0) {
         return NNHostProbeStatusUnreachable;
     }
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 
-    int connectErr = 0;
-    const bool ok = ConnectTcpWithTimeout(fd, tcpAddr, timeoutMs > 0 ? timeoutMs : 1000, connectErr);
-    close(fd);
+    if (connect(fd, reinterpret_cast<const sockaddr *>(&udpAddr), sizeof(udpAddr)) < 0) {
+        close(fd);
+        return NNHostProbeStatusUnreachable;
+    }
 
-    if (ok) {
-        return NNHostProbeStatusServiceReady;
+    auto sendProbePing = [fd](uint32_t seq, int &outErr) -> bool {
+        uint8_t pkt[sizeof(nn::proto::UdpHeader) + sizeof(nn::proto::PingPacket)]{};
+        nn::proto::UdpHeader uh{};
+        uh.magic = nn::proto::kMagic;
+        uh.packet_type = static_cast<uint8_t>(nn::proto::UdpPacketType::Ping);
+        uh.flags = nn::proto::kUdpFlagProbeOnly;
+        uh.payload_len = sizeof(nn::proto::PingPacket);
+
+        nn::proto::PingPacket pp{};
+        pp.seq = seq;
+        pp.client_send_ts_us = NowMicros();
+
+        std::memcpy(pkt, &uh, sizeof(uh));
+        std::memcpy(pkt + sizeof(uh), &pp, sizeof(pp));
+
+        const ssize_t sent = send(fd, pkt, sizeof(pkt), 0);
+        if (sent == static_cast<ssize_t>(sizeof(pkt))) {
+            outErr = 0;
+            return true;
+        }
+        outErr = errno;
+        return false;
+    };
+
+    auto waitForPong = [fd](uint32_t seqA, uint32_t seqB, int waitMs) -> NNHostProbeStatus {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs);
+        while (true) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return NNHostProbeStatusUnreachable;
+            }
+            const int remainMs = std::max(1, static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
+
+            pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            const int prc = poll(&pfd, 1, remainMs);
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                return NNHostProbeStatusUnreachable;
+            }
+            if (prc == 0) {
+                return NNHostProbeStatusUnreachable;
+            }
+
+            if (pfd.revents & POLLERR) {
+                int soErr = 0;
+                socklen_t soLen = sizeof(soErr);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == ECONNREFUSED) {
+                    return NNHostProbeStatusNetworkAlivePortClosed;
+                }
+            }
+
+            uint8_t buf[256]{};
+            const ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+            if (n < 0) {
+                if (errno == ECONNREFUSED) {
+                    return NNHostProbeStatusNetworkAlivePortClosed;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                    continue;
+                }
+                return NNHostProbeStatusUnreachable;
+            }
+
+            if (n == static_cast<ssize_t>(sizeof(nn::proto::UdpHeader) + sizeof(nn::proto::PingPacket))) {
+                nn::proto::UdpHeader rh{};
+                nn::proto::PingPacket rpp{};
+                std::memcpy(&rh, buf, sizeof(rh));
+                std::memcpy(&rpp, buf + sizeof(rh), sizeof(rpp));
+                if (rh.magic == nn::proto::kMagic &&
+                    rh.packet_type == static_cast<uint8_t>(nn::proto::UdpPacketType::Pong) &&
+                    (rpp.seq == seqA || rpp.seq == seqB)) {
+                    return NNHostProbeStatusServiceReady;
+                }
+            }
+        }
+    };
+
+    const int totalTimeoutMs = timeoutMs > 0 ? timeoutMs : 800;
+    const int firstWaitMs = std::min(350, std::max(150, totalTimeoutMs / 2));
+    const int secondWaitMs = totalTimeoutMs - firstWaitMs;
+
+    const uint32_t seq1 = gProbeSeq.fetch_add(1);
+    int sendErr = 0;
+    if (!sendProbePing(seq1, sendErr)) {
+        close(fd);
+        return (sendErr == ECONNREFUSED) ? NNHostProbeStatusNetworkAlivePortClosed : NNHostProbeStatusUnreachable;
     }
-    if (connectErr == ECONNREFUSED) {
-        return NNHostProbeStatusNetworkAlivePortClosed;
+
+    NNHostProbeStatus status = waitForPong(seq1, seq1, firstWaitMs);
+    if (status == NNHostProbeStatusUnreachable && secondWaitMs > 0) {
+        const uint32_t seq2 = gProbeSeq.fetch_add(1);
+        if (!sendProbePing(seq2, sendErr)) {
+            close(fd);
+            return (sendErr == ECONNREFUSED) ? NNHostProbeStatusNetworkAlivePortClosed : NNHostProbeStatusUnreachable;
+        }
+        status = waitForPong(seq1, seq2, secondWaitMs);
     }
-    return NNHostProbeStatusUnreachable;
+
+    close(fd);
+    return status;
 }
 
 - (void)sendMouseAbsX:(uint16_t)normX y:(uint16_t)normY {

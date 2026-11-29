@@ -101,6 +101,12 @@ enum WakePhase: Equatable {
     }
 }
 
+enum DevicePresence: Equatable {
+    case unknown
+    case online
+    case offline
+}
+
 @MainActor
 final class StreamSession: ObservableObject {
     private var isLoadingPreferences = true
@@ -181,8 +187,8 @@ final class StreamSession: ObservableObject {
     // Live runtime state
     @Published var isConnected: Bool = false
     @Published var isConnecting: Bool = false
-    @Published var wakePhase: WakePhase = .idle
-    @Published var wakeTargetDeviceId: UUID? = nil
+    @Published var wakePhasesByDevice: [UUID: WakePhase] = [:]
+    @Published var devicePresenceByDevice: [UUID: DevicePresence] = [:]
     @Published var relativeMouseActive: Bool = false
     @Published var showStatsPopover: Bool = false
     @Published var pinStatsOverlay: Bool = false
@@ -199,8 +205,13 @@ final class StreamSession: ObservableObject {
     private var decoder: VideoDecoder?
     private var statsTimer: Timer?
     private var connectAttemptId: UInt64 = 0
-    private var wakeAttemptId: UInt64 = 0
-    private var wakeTask: Task<Void, Never>?
+    private var wakeAttemptIdsByDevice: [UUID: UInt64] = [:]
+    private var wakeTasksByDevice: [UUID: Task<Void, Never>] = [:]
+    private var presenceMissCountByDevice: [UUID: Int] = [:]
+    private var presenceTask: Task<Void, Never>?
+    private var presenceGeneration: UInt64 = 0
+    private var isAppForegroundActive: Bool = true
+    private var hostEditRefreshTask: Task<Void, Never>?
     private var activeSessionHost: String?
     private var activeSessionDeviceName: String = ""
     private var activeSessionUsedVirtualDisplay = false
@@ -212,8 +223,16 @@ final class StreamSession: ObservableObject {
         devices.first(where: { $0.id == selectedDeviceId })
     }
 
+    func wakePhase(for deviceId: UUID) -> WakePhase {
+        wakePhasesByDevice[deviceId] ?? .idle
+    }
+
+    func devicePresence(for deviceId: UUID) -> DevicePresence {
+        devicePresenceByDevice[deviceId] ?? .unknown
+    }
+
     var visibleWakePhaseForSelectedDevice: WakePhase {
-        wakeTargetDeviceId == selectedDeviceId ? wakePhase : .idle
+        wakePhase(for: selectedDeviceId)
     }
 
     var isWakingSelectedDevice: Bool {
@@ -248,6 +267,7 @@ final class StreamSession: ObservableObject {
             }
         }
         gamepadManager.startMonitoring()
+        startPresenceMonitoring(immediate: true)
     }
 
     private func savePref(_ value: Any, forKey key: String) {
@@ -313,8 +333,14 @@ final class StreamSession: ObservableObject {
             swapCommandToCtrl: swapCommandToCtrl
         )
         if current != updated {
+            let hostChanged = current.trimmedHost != updated.trimmedHost
             devices[idx] = updated
             saveDevices()
+            if hostChanged {
+                devicePresenceByDevice.removeValue(forKey: current.id)
+                presenceMissCountByDevice.removeValue(forKey: current.id)
+                scheduleHostEditPresenceRefresh()
+            }
         }
     }
 
@@ -410,7 +436,6 @@ final class StreamSession: ObservableObject {
         guard !isConnecting && !isConnected else { return }
         guard selectedDeviceId != id else { return }
         guard let device = devices.first(where: { $0.id == id }) else { return }
-        stopWakeMonitoring(clearStatus: true)
         selectedDeviceId = id
         saveSelectedDeviceId()
         applyDeviceToSession(device)
@@ -419,7 +444,6 @@ final class StreamSession: ObservableObject {
 
     func addDevice() {
         guard !isConnecting && !isConnected else { return }
-        stopWakeMonitoring(clearStatus: true)
         let profile = DeviceProfile.makeDefault()
         devices.append(profile)
         selectedDeviceId = profile.id
@@ -432,7 +456,6 @@ final class StreamSession: ObservableObject {
     func duplicateDevice(id: UUID) {
         guard !isConnecting && !isConnected else { return }
         guard let idx = devices.firstIndex(where: { $0.id == id }) else { return }
-        stopWakeMonitoring(clearStatus: true)
         var copy = devices[idx]
         copy.id = UUID()
         if !copy.trimmedName.isEmpty {
@@ -444,12 +467,17 @@ final class StreamSession: ObservableObject {
         saveDevices()
         saveSelectedDeviceId()
         statusMessage = l10n.statusNotConnected
+        if !copy.trimmedHost.isEmpty {
+            startPresenceMonitoring(immediate: true)
+        }
     }
 
     func deleteDevice(id: UUID) {
         guard !isConnecting && !isConnected && devices.count > 1 else { return }
         guard let idx = devices.firstIndex(where: { $0.id == id }) else { return }
-        stopWakeMonitoring(clearStatus: true)
+        stopWakeMonitoring(for: id, clearStatus: true)
+        devicePresenceByDevice.removeValue(forKey: id)
+        presenceMissCountByDevice.removeValue(forKey: id)
         devices.remove(at: idx)
         if selectedDeviceId == id {
             let nextIdx = min(idx, devices.count - 1)
@@ -472,38 +500,178 @@ final class StreamSession: ObservableObject {
         }
     }
 
-    func stopWakeMonitoring(clearStatus: Bool = true) {
-        wakeAttemptId &+= 1
-        wakeTask?.cancel()
-        wakeTask = nil
+    func stopWakeMonitoring(for deviceId: UUID, clearStatus: Bool = true) {
+        wakeAttemptIdsByDevice[deviceId] = (wakeAttemptIdsByDevice[deviceId] ?? 0) &+ 1
+        wakeTasksByDevice.removeValue(forKey: deviceId)?.cancel()
         if clearStatus {
-            wakePhase = .idle
-            wakeTargetDeviceId = nil
+            wakePhasesByDevice.removeValue(forKey: deviceId)
+        }
+    }
+
+    func stopAllWakeMonitoring(clearStatus: Bool = true) {
+        let allIds = Set(wakeTasksByDevice.keys).union(wakePhasesByDevice.keys)
+        for id in allIds {
+            stopWakeMonitoring(for: id, clearStatus: clearStatus)
+        }
+    }
+
+    func setAppForegroundActive(_ active: Bool) {
+        guard isAppForegroundActive != active else { return }
+        isAppForegroundActive = active
+        if active && !isConnected && !isConnecting {
+            startPresenceMonitoring(immediate: true)
+        } else {
+            stopPresenceMonitoring()
+        }
+    }
+
+    func stopPresenceMonitoring() {
+        presenceGeneration &+= 1
+        presenceTask?.cancel()
+        presenceTask = nil
+        hostEditRefreshTask?.cancel()
+        hostEditRefreshTask = nil
+    }
+
+    private func scheduleHostEditPresenceRefresh() {
+        hostEditRefreshTask?.cancel()
+        guard isAppForegroundActive && !isConnected && !isConnecting else { return }
+        hostEditRefreshTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard let self = self, !Task.isCancelled else { return }
+            guard self.isAppForegroundActive && !self.isConnected && !self.isConnecting else { return }
+            self.startPresenceMonitoring(immediate: true)
+        }
+    }
+
+    func startPresenceMonitoring(immediate: Bool = true) {
+        guard isAppForegroundActive && !isConnected && !isConnecting else { return }
+        presenceGeneration &+= 1
+        let gen = presenceGeneration
+        presenceTask?.cancel()
+
+        presenceTask = Task { [weak self] in
+            if !immediate {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+            }
+
+            while !Task.isCancelled {
+                guard let self = self,
+                      self.presenceGeneration == gen,
+                      self.isAppForegroundActive,
+                      !self.isConnected,
+                      !self.isConnecting else {
+                    return
+                }
+
+                var targets: [(UUID, String)] = []
+                for device in self.devices {
+                    let host = device.trimmedHost
+                    if host.isEmpty {
+                        if self.devicePresenceByDevice[device.id] != nil {
+                            self.devicePresenceByDevice.removeValue(forKey: device.id)
+                        }
+                        self.presenceMissCountByDevice.removeValue(forKey: device.id)
+                    } else if !self.wakePhase(for: device.id).isInProgress {
+                        targets.append((device.id, host))
+                    }
+                }
+
+                if !targets.isEmpty {
+                    let results: [(UUID, String, NNHostProbeStatus)] = await withTaskGroup(
+                        of: (UUID, String, NNHostProbeStatus).self
+                    ) { group in
+                        for (id, host) in targets {
+                            group.addTask {
+                                await withCheckedContinuation { continuation in
+                                    DispatchQueue.global(qos: .utility).async {
+                                        let status = NNStreamClientCore.probeHost(host, mediaPort: 48991, timeoutMs: 700)
+                                        continuation.resume(returning: (id, host, status))
+                                    }
+                                }
+                            }
+                        }
+                        var collected: [(UUID, String, NNHostProbeStatus)] = []
+                        for await item in group {
+                            collected.append(item)
+                        }
+                        return collected
+                    }
+
+                    guard self.presenceGeneration == gen,
+                          !Task.isCancelled,
+                          self.isAppForegroundActive,
+                          !self.isConnected,
+                          !self.isConnecting else {
+                        return
+                    }
+
+                    for (id, probedHost, status) in results {
+                        guard let currentDevice = self.devices.first(where: { $0.id == id }),
+                              currentDevice.trimmedHost == probedHost,
+                              !self.wakePhase(for: id).isInProgress else {
+                            continue
+                        }
+
+                        if status == .serviceReady {
+                            self.presenceMissCountByDevice[id] = 0
+                            if self.devicePresenceByDevice[id] != .online {
+                                self.devicePresenceByDevice[id] = .online
+                            }
+                            switch self.wakePhase(for: id) {
+                            case .timeoutOffline, .timeoutServiceClosed, .failed:
+                                self.wakePhasesByDevice.removeValue(forKey: id)
+                            default:
+                                break
+                            }
+                        } else {
+                            if self.devicePresenceByDevice[id] == .online {
+                                let misses = (self.presenceMissCountByDevice[id] ?? 0) + 1
+                                self.presenceMissCountByDevice[id] = misses
+                                if misses >= 2 {
+                                    self.devicePresenceByDevice[id] = .offline
+                                    if case .online = self.wakePhase(for: id) {
+                                        self.wakePhasesByDevice.removeValue(forKey: id)
+                                    }
+                                }
+                            } else if self.devicePresenceByDevice[id] != .offline {
+                                self.devicePresenceByDevice[id] = .offline
+                            }
+                        }
+                    }
+                }
+
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+            }
         }
     }
 
     func wakeDevice(id: UUID) {
         guard !isConnecting && !isConnected else { return }
+        guard let device = devices.first(where: { $0.id == id }) else { return }
         if selectedDeviceId != id {
             selectDevice(id: id)
         }
-        guard let normalizedMac = DeviceProfile.normalizeMacAddress(macAddress) else {
-            wakeTargetDeviceId = id
-            wakePhase = .failed(l10n.wolInvalidMac)
+        let rawMac = (selectedDeviceId == id) ? macAddress : device.macAddress
+        guard let normalizedMac = DeviceProfile.normalizeMacAddress(rawMac) else {
+            wakePhasesByDevice[id] = .failed(l10n.wolInvalidMac)
             return
         }
-        if macAddress != normalizedMac {
+        if selectedDeviceId == id && macAddress != normalizedMac {
             macAddress = normalizedMac
+        } else if let idx = devices.firstIndex(where: { $0.id == id }), devices[idx].macAddress != normalizedMac {
+            devices[idx].macAddress = normalizedMac
+            saveDevices()
         }
 
-        stopWakeMonitoring(clearStatus: false)
-        wakeAttemptId &+= 1
-        let attemptId = wakeAttemptId
-        wakeTargetDeviceId = id
-        wakePhase = .sending
-        let targetHost = hostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        stopWakeMonitoring(for: id, clearStatus: false)
+        let attemptId = (wakeAttemptIdsByDevice[id] ?? 0) &+ 1
+        wakeAttemptIdsByDevice[id] = attemptId
+        wakePhasesByDevice[id] = .sending
+        let targetHost = ((selectedDeviceId == id) ? hostAddress : device.host)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        wakeTask = Task { [weak self] in
+        let task = Task { [weak self] in
             let sendResult: Result<Void, Error> = await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     do {
@@ -518,78 +686,84 @@ final class StreamSession: ObservableObject {
                 }
             }
 
-            guard let self = self, !Task.isCancelled, self.wakeAttemptId == attemptId else { return }
+            guard let self = self,
+                  !Task.isCancelled,
+                  self.wakeAttemptIdsByDevice[id] == attemptId else { return }
+
             switch sendResult {
             case .failure(let err):
                 ClientLogger.shared.error("WOL send failed for \(normalizedMac): \(err.localizedDescription)")
-                self.wakePhase = .failed(err.localizedDescription)
-                self.wakeTask = nil
+                self.wakePhasesByDevice[id] = .failed(err.localizedDescription)
+                self.wakeTasksByDevice.removeValue(forKey: id)
                 return
             case .success:
                 ClientLogger.shared.info("Sent WOL magic packet to \(normalizedMac) (hostHint='\(targetHost)')")
             }
 
             guard !targetHost.isEmpty else {
-                self.wakePhase = .sentNoHost
-                self.wakeTask = nil
+                self.wakePhasesByDevice[id] = .sentNoHost
+                self.wakeTasksByDevice.removeValue(forKey: id)
                 return
             }
 
             let maxDurationSec = 120
             let startTime = Date()
             var sawNetworkAlive = false
-            self.wakePhase = .waitingForHost(elapsedSeconds: 0)
+            self.wakePhasesByDevice[id] = .waitingForHost(elapsedSeconds: 0)
 
-            while !Task.isCancelled && self.wakeAttemptId == attemptId {
+            while !Task.isCancelled && self.wakeAttemptIdsByDevice[id] == attemptId {
                 let probeStatus: NNHostProbeStatus = await withCheckedContinuation { continuation in
                     DispatchQueue.global(qos: .utility).async {
-                        let status = NNStreamClientCore.probeHost(targetHost, controlPort: 48990, timeoutMs: 1000)
+                        let status = NNStreamClientCore.probeHost(targetHost, mediaPort: 48991, timeoutMs: 800)
                         continuation.resume(returning: status)
                     }
                 }
 
-                guard !Task.isCancelled && self.wakeAttemptId == attemptId else { return }
+                guard !Task.isCancelled && self.wakeAttemptIdsByDevice[id] == attemptId else { return }
                 let elapsedNow = max(1, Int(Date().timeIntervalSince(startTime).rounded()))
 
                 switch probeStatus {
                 case .serviceReady:
-                    self.wakePhase = .online(elapsedSeconds: elapsedNow)
-                    self.wakeTask = nil
+                    self.presenceMissCountByDevice[id] = 0
+                    self.devicePresenceByDevice[id] = .online
+                    self.wakePhasesByDevice[id] = .online(elapsedSeconds: elapsedNow)
+                    self.wakeTasksByDevice.removeValue(forKey: id)
                     ClientLogger.shared.info("WOL target \(targetHost) is online and nnStream ready in \(elapsedNow)s")
                     return
                 case .networkAlivePortClosed:
                     sawNetworkAlive = true
-                    self.wakePhase = .hostNetworkAlive(elapsedSeconds: elapsedNow)
+                    self.wakePhasesByDevice[id] = .hostNetworkAlive(elapsedSeconds: elapsedNow)
                 case .unreachable:
-                    self.wakePhase = sawNetworkAlive
+                    self.wakePhasesByDevice[id] = sawNetworkAlive
                         ? .hostNetworkAlive(elapsedSeconds: elapsedNow)
                         : .waitingForHost(elapsedSeconds: elapsedNow)
                 @unknown default:
-                    self.wakePhase = sawNetworkAlive
+                    self.wakePhasesByDevice[id] = sawNetworkAlive
                         ? .hostNetworkAlive(elapsedSeconds: elapsedNow)
                         : .waitingForHost(elapsedSeconds: elapsedNow)
                 }
 
                 if Date().timeIntervalSince(startTime) >= Double(maxDurationSec) {
                     if sawNetworkAlive {
-                        self.wakePhase = .timeoutServiceClosed(totalSeconds: maxDurationSec)
-                        ClientLogger.shared.info("WOL monitor timed out after \(maxDurationSec)s: \(targetHost) network alive, port 48990 closed")
+                        self.wakePhasesByDevice[id] = .timeoutServiceClosed(totalSeconds: maxDurationSec)
+                        ClientLogger.shared.info("WOL monitor timed out after \(maxDurationSec)s: \(targetHost) network alive, UDP 48991 unresponsive")
                     } else {
-                        self.wakePhase = .timeoutOffline(totalSeconds: maxDurationSec)
+                        self.wakePhasesByDevice[id] = .timeoutOffline(totalSeconds: maxDurationSec)
                         ClientLogger.shared.info("WOL monitor timed out after \(maxDurationSec)s: \(targetHost) unreachable")
                     }
-                    self.wakeTask = nil
+                    self.wakeTasksByDevice.removeValue(forKey: id)
                     return
                 }
 
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard !Task.isCancelled && self.wakeAttemptId == attemptId else { return }
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                guard !Task.isCancelled && self.wakeAttemptIdsByDevice[id] == attemptId else { return }
                 let tickedElapsed = min(maxDurationSec, max(1, Int(Date().timeIntervalSince(startTime).rounded())))
-                self.wakePhase = sawNetworkAlive
+                self.wakePhasesByDevice[id] = sawNetworkAlive
                     ? .hostNetworkAlive(elapsedSeconds: tickedElapsed)
                     : .waitingForHost(elapsedSeconds: tickedElapsed)
             }
         }
+        wakeTasksByDevice[id] = task
     }
 
     var effectiveDimensions: (UInt16, UInt16) {
@@ -649,7 +823,8 @@ final class StreamSession: ObservableObject {
         }
         let connectingDeviceId = selectedDeviceId
         let connectingDisplayName = selectedDevice?.trimmedName ?? ""
-        stopWakeMonitoring(clearStatus: true)
+        stopWakeMonitoring(for: connectingDeviceId, clearStatus: true)
+        stopPresenceMonitoring()
         hostAddress = targetHost
         metalView.swapCommandToCtrl = swapCommandToCtrl
         warmStandbyHost = nil
@@ -762,6 +937,9 @@ final class StreamSession: ObservableObject {
                     self.statusMessage = error.localizedDescription
                     self.decoder?.invalidate()
                     self.decoder = nil
+                    if self.isAppForegroundActive {
+                        self.startPresenceMonitoring(immediate: true)
+                    }
                     return
                 }
 
@@ -774,6 +952,8 @@ final class StreamSession: ObservableObject {
                 self.activeSessionKeepVddOnDisconnect =
                     configC.useVirtualDisplay && configC.keepVirtualDisplayOnDisconnect
                 self.isConnected = true
+                self.presenceMissCountByDevice[connectingDeviceId] = 0
+                self.devicePresenceByDevice[connectingDeviceId] = .online
                 self.serverGpuName = self.core.serverGpuName
                 if let idx = self.devices.firstIndex(where: { $0.id == connectingDeviceId }),
                    self.devices[idx].lastGpuName != self.serverGpuName {
@@ -833,7 +1013,6 @@ final class StreamSession: ObservableObject {
     }
 
     func disconnect(forceRestoreDisplay: Bool = false) {
-        stopWakeMonitoring(clearStatus: true)
         connectAttemptId &+= 1
         isConnecting = false
         metalView.releaseAllPressedKeys()
@@ -892,5 +1071,8 @@ final class StreamSession: ObservableObject {
         showStatsPopover = false
         pinStatsOverlay = false
         statusMessage = message
+        if isAppForegroundActive && !isConnecting {
+            startPresenceMonitoring(immediate: true)
+        }
     }
 }

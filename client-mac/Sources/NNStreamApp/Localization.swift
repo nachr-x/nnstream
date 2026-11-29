@@ -102,6 +102,10 @@ struct L10n {
     var deviceContextWake: String { t("唤醒此设备", "Wake Device") }
     var deviceContextDuplicate: String { t("复制配置", "Duplicate") }
     var deviceContextDelete: String { t("删除设备", "Delete") }
+    var deviceStatusOnline: String { t("在线 · nnStream 就绪", "Online · nnStream ready") }
+    var deviceStatusOffline: String { t("离线", "Offline") }
+    var deviceStatusWaking: String { t("正在唤醒并检测上线…", "Waking and checking status...") }
+    var deviceStatusWakeFailed: String { t("唤醒超时或失败", "Wake timed out or failed") }
 
     var groupTarget: String { t("连接目标", "Connection Target") }
     var hostPlaceholder: String { t("Windows 局域网 IP (如 192.168.1.100)", "Windows LAN IP (e.g. 192.168.1.100)") }

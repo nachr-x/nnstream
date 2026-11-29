@@ -103,7 +103,7 @@ typedef void (^NNDisconnectHandler)(NSString *reason);
                   hostHint:(nullable NSString *)hostHint
                      error:(NSError * _Nullable * _Nullable)outError;
 + (NNHostProbeStatus)probeHost:(NSString *)host
-                   controlPort:(uint16_t)controlPort
+                     mediaPort:(uint16_t)mediaPort
                      timeoutMs:(int)timeoutMs;
 
 // High-priority UDP input senders (non-blocking)

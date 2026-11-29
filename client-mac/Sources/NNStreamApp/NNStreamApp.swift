@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     weak var session: StreamSession?
     private weak var mainWindow: NSWindow?
     private var windowObservers: [NSObjectProtocol] = []
+    private var appLifecycleObservers: [NSObjectProtocol] = []
     private var isShowingCloseAlert = false
     private var isShowingQuitAlert = false
     private var isExitingFullScreen = false
@@ -26,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ClientLogger.shared.info("=== nnStream v\(ver) (\(build)) started on macOS \(osVer) ===")
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        installAppLifecycleObservers()
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             for window in NSApp.windows {
@@ -76,16 +78,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         if let session = session {
-            session.stopWakeMonitoring(clearStatus: true)
+            session.stopAllWakeMonitoring(clearStatus: true)
+            session.stopPresenceMonitoring()
             if session.isConnected {
                 session.disconnect(forceRestoreDisplay: true)
             }
         }
         removeWindowObservers()
+        removeAppLifecycleObservers()
+    }
+
+    private func installAppLifecycleObservers() {
+        removeAppLifecycleObservers()
+        let nc = NotificationCenter.default
+        let activeObs = nc.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.session?.setAppForegroundActive(!NSApp.isHidden)
+            }
+        }
+        let resignObs = nc.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.session?.setAppForegroundActive(false)
+            }
+        }
+        let hideObs = nc.addObserver(
+            forName: NSApplication.didHideNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.session?.setAppForegroundActive(false)
+            }
+        }
+        let unhideObs = nc.addObserver(
+            forName: NSApplication.didUnhideNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.session?.setAppForegroundActive(NSApp.isActive)
+            }
+        }
+        appLifecycleObservers = [activeObs, resignObs, hideObs, unhideObs]
+    }
+
+    private func removeAppLifecycleObservers() {
+        let nc = NotificationCenter.default
+        for obs in appLifecycleObservers {
+            nc.removeObserver(obs)
+        }
+        appLifecycleObservers.removeAll()
     }
 
     func attach(session: StreamSession, window: NSWindow? = nil) {
         self.session = session
+        session.setAppForegroundActive(NSApp.isActive && !NSApp.isHidden)
         session.metalView.onRequestCloseConfirm = { [weak self] in
             self?.requestCloseCurrentWindow()
         }
@@ -910,7 +965,7 @@ struct ContentView: View {
                                     TextField(l10n.hostPlaceholder, text: $session.hostAddress)
                                         .textFieldStyle(.roundedBorder)
                                         .frame(maxWidth: .infinity)
-                                        .disabled(session.isConnecting)
+                                        .disabled(session.isConnecting || session.isWakingSelectedDevice)
                                         .onSubmit {
                                             session.connect()
                                         }
@@ -937,7 +992,7 @@ struct ContentView: View {
                                     if session.isWakingSelectedDevice {
                                         Button(l10n.wolStopButton) {
                                             appDelegate.clearTextFocus()
-                                            session.stopWakeMonitoring(clearStatus: true)
+                                            session.stopWakeMonitoring(for: session.selectedDeviceId, clearStatus: true)
                                         }
                                         .buttonStyle(.bordered)
                                         .controlSize(.regular)
@@ -1200,6 +1255,8 @@ struct ContentView: View {
                     .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
+                Spacer(minLength: 4)
+                deviceStatusIndicator(for: device)
             }
 
             if !device.trimmedName.isEmpty {
@@ -1274,6 +1331,41 @@ struct ContentView: View {
     }
 
     @ViewBuilder
+    private func deviceStatusIndicator(for device: DeviceProfile) -> some View {
+        let phase = session.wakePhase(for: device.id)
+        if phase.isInProgress {
+            ProgressView()
+                .controlSize(.mini)
+                .help(l10n.deviceStatusWaking)
+        } else {
+            switch phase {
+            case .timeoutOffline, .timeoutServiceClosed, .failed:
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .help(l10n.deviceStatusWakeFailed)
+            default:
+                if !device.trimmedHost.isEmpty {
+                    switch session.devicePresence(for: device.id) {
+                    case .online:
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 7, height: 7)
+                            .help(l10n.deviceStatusOnline)
+                    case .offline:
+                        Circle()
+                            .fill(Color.secondary.opacity(0.35))
+                            .frame(width: 7, height: 7)
+                            .help(l10n.deviceStatusOffline)
+                    case .unknown:
+                        EmptyView()
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func wakeStatusRow(phase: WakePhase) -> some View {
         let message: String = {
             switch phase {
@@ -1330,7 +1422,7 @@ struct ContentView: View {
                 if !phase.isInProgress {
                     Button {
                         appDelegate.clearTextFocus()
-                        session.stopWakeMonitoring(clearStatus: true)
+                        session.stopWakeMonitoring(for: session.selectedDeviceId, clearStatus: true)
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .semibold))

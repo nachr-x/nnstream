@@ -46,6 +46,11 @@ enum class UdpPacketType : uint8_t {
     VideoFeedback = 11,
 };
 
+enum UdpHeaderFlags : uint8_t {
+    kUdpFlagNone = 0,
+    kUdpFlagProbeOnly = 1u << 0, // Stateless Ping/Pong presence probe; must not alter active stream endpoint
+};
+
 enum VideoFrameFlags : uint16_t {
     kVideoFlagNone = 0,
     kVideoFlagIdr = 1u << 0,
