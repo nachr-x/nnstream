@@ -65,7 +65,7 @@
 ## 🚀 快速上手
 
 1. **安装 Windows 服务端**：从 [Releases](https://github.com/nachr-x/nnstream/releases/latest) 下载 `nnStream-Host-Setup-<版本>-x64.exe` 以管理员身份运行（自动完成防火墙、开机服务与虚拟屏/手柄驱动安装），右键系统托盘图标可一键复制本机局域网 IP。
-2. **安装 macOS 客户端**：下载 `nnStream-<版本>-arm64.dmg` 拖入「应用程序」，打开后添加 Windows 主机 IP 即可连接。
+2. **安装 macOS 客户端**：从 [Releases](https://github.com/nachr-x/nnstream/releases/latest) 下载 `nnStream-<版本>-arm64.dmg` 拖入「应用程序」，打开后添加 Windows 主机 IP 即可连接。
 
 > **兼容性说明**：已在 Windows 10 / 11 下的代表性 AMD（AMF）、Intel（Arc / 核显 QSV）与 NVIDIA（RTX NVENC）显卡及 Apple Silicon macOS 上实机验证（按 macOS 14+ 目标构建）。目前仍处于早期版本，尚未覆盖所有代际显卡与全部 macOS 小版本，如在你的设备上遇到问题欢迎提交 Issue 反馈。
 

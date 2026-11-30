@@ -65,7 +65,7 @@
 ## 🚀 Quick Start
 
 1. **Install Windows Host**: Download `nnStream-Host-Setup-<version>-x64.exe` from [Releases](https://github.com/nachr-x/nnstream/releases/latest) and run as Administrator (sets up firewall rules, boot service, and virtual display / controller drivers). Right-click the system tray icon to copy your LAN IP.
-2. **Install macOS Client**: Download `nnStream-<version>-arm64.dmg`, drag `nnStream.app` into **Applications**, open it, and add your Windows host IP to connect.
+2. **Install macOS Client**: Download `nnStream-<version>-arm64.dmg` from [Releases](https://github.com/nachr-x/nnstream/releases/latest), drag `nnStream.app` into **Applications**, open it, and add your Windows host IP to connect.
 
 > **Compatibility Note**: Verified on representative AMD (AMF), Intel (Arc / iGPU QSV), and NVIDIA (RTX NVENC) GPUs on Windows 10 & 11, and on Apple Silicon macOS (built targeting macOS 14+). As an early release, not every GPU generation or macOS version has been exhaustively tested — bug reports and hardware feedback are very welcome!
 
