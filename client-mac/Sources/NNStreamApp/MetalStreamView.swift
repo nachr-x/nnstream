@@ -118,6 +118,7 @@ final class MetalStreamNSView: NSView {
     var swapCommandToCtrl = false
     var onRelativeModeChanged: ((Bool) -> Void)?
     var onRequestCloseConfirm: (() -> Void)?
+    var onRequestToggleFullScreen: (() -> Void)?
     var onWindowAttached: ((NSWindow) -> Void)?
     var onMouseInteraction: (() -> Void)?
 
@@ -265,6 +266,16 @@ final class MetalStreamNSView: NSView {
             releaseAllPressedKeys()
             setRelativeMouseMode(false)
             onRequestCloseConfirm?()
+            return nil
+        }
+
+        // Handle Control+Command+F (Toggle Fullscreen) directly so it works reliably while streaming
+        // even when the menu bar is auto-hidden or SwiftUI omits the default View menu.
+        if mods == [.control, .command] && kc == 0x03 {
+            releaseAllPressedKeys()
+            if !event.isARepeat {
+                onRequestToggleFullScreen?()
+            }
             return nil
         }
 

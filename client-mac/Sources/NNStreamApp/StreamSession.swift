@@ -190,6 +190,7 @@ final class StreamSession: ObservableObject {
     // Live runtime state
     @Published var isConnected: Bool = false
     @Published var isConnecting: Bool = false
+    @Published var isFullScreen: Bool = false
     @Published var hostSupportsClipboardText: Bool = false
     @Published var wakePhasesByDevice: [UUID: WakePhase] = [:]
     @Published var devicePresenceByDevice: [UUID: DevicePresence] = [:]

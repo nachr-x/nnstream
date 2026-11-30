@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var appLifecycleObservers: [NSObjectProtocol] = []
     private var isShowingCloseAlert = false
     private var isShowingQuitAlert = false
+    private var isEnteringFullScreen = false
     private var isExitingFullScreen = false
     private var isTerminatingApp = false
     private var justDismissedCloseSheet = false
@@ -145,6 +146,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         session.metalView.onRequestCloseConfirm = { [weak self] in
             self?.requestCloseCurrentWindow()
         }
+        session.metalView.onRequestToggleFullScreen = { [weak self] in
+            self?.toggleFullScreen()
+        }
         session.metalView.onWindowAttached = { [weak self] win in
             self?.attachWindow(win)
         }
@@ -166,6 +170,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             removeWindowObservers()
             mainWindow = window
             let nc = NotificationCenter.default
+            let fullScreenWillEnterObs = nc.addObserver(
+                forName: NSWindow.willEnterFullScreenNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.isEnteringFullScreen = true
+                }
+            }
             let fullScreenEnterObs = nc.addObserver(
                 forName: NSWindow.didEnterFullScreenNotification,
                 object: window,
@@ -173,9 +186,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ) { [weak self, weak window] _ in
                 Task { @MainActor in
                     guard let self = self, let win = window else { return }
+                    self.isEnteringFullScreen = false
                     self.isExitingFullScreen = false
+                    self.session?.isFullScreen = true
                     self.hookCloseButton(for: win)
                     self.pruneMainMenu()
+                    if let session = self.session,
+                       session.isConnected,
+                       win.attachedSheet == nil,
+                       !self.isShowingCloseAlert,
+                       !self.isShowingQuitAlert {
+                        win.makeFirstResponder(session.metalView)
+                    }
                 }
             }
             let fullScreenWillExitObs = nc.addObserver(
@@ -194,17 +216,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ) { [weak self, weak window] _ in
                 Task { @MainActor in
                     guard let self = self, let win = window else { return }
+                    self.isEnteringFullScreen = false
                     self.isExitingFullScreen = false
+                    self.session?.isFullScreen = false
                     self.hookCloseButton(for: win)
                     self.pruneMainMenu()
+                    if let session = self.session,
+                       session.isConnected,
+                       win.attachedSheet == nil,
+                       !self.isShowingCloseAlert,
+                       !self.isShowingQuitAlert {
+                        win.makeFirstResponder(session.metalView)
+                    }
                 }
             }
             windowObservers.append(contentsOf: [
+                fullScreenWillEnterObs,
                 fullScreenEnterObs,
                 fullScreenWillExitObs,
                 fullScreenDidExitObs,
             ])
         }
+        session?.isFullScreen = window.styleMask.contains(.fullScreen)
         hookCloseButton(for: window)
     }
 
@@ -253,7 +286,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             if isViewMenu(sub) {
                 trimViewMenu(sub)
-                sub.delegate = self
+                if sub.items.isEmpty {
+                    toRemove.append(item)
+                } else {
+                    sub.delegate = self
+                }
                 continue
             }
 
@@ -504,6 +541,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             completion(alert.runModal())
         }
+    }
+
+    /// Toggles macOS native full screen for the main window on both home screen and active streams.
+    func toggleFullScreen() {
+        guard !isShowingCloseAlert && !isShowingQuitAlert && !isTerminatingApp else { return }
+        guard !isEnteringFullScreen && !isExitingFullScreen else { return }
+        guard let win = resolveMainWindow(), win.attachedSheet == nil else { return }
+
+        if let session = session, session.isConnected {
+            session.metalView.releaseAllPressedKeys()
+        }
+        win.toggleFullScreen(nil)
     }
 
     /// Automatically exits macOS native full screen when returning from an active stream
@@ -783,6 +832,17 @@ struct NNStreamApp: App {
                 .keyboardShortcut("r", modifiers: [.command, .option])
                 .disabled(!session.isConnected)
 
+                Button(l10n.menuDisconnect) {
+                    session.disconnect()
+                }
+                .keyboardShortcut("e", modifiers: [.command, .option])
+                .disabled(!session.isConnected)
+
+                Button(session.isFullScreen ? l10n.menuExitFullScreen : l10n.menuEnterFullScreen) {
+                    appDelegate.toggleFullScreen()
+                }
+                .keyboardShortcut("f", modifiers: [.control, .command])
+
                 Toggle(
                     l10n.menuClipboardSync,
                     isOn: Binding(
@@ -797,12 +857,6 @@ struct NNStreamApp: App {
                 Button(l10n.menuOpenLog) {
                     ClientLogger.shared.openLogFile()
                 }
-
-                Button(l10n.menuDisconnect) {
-                    session.disconnect()
-                }
-                .keyboardShortcut("e", modifiers: [.command, .option])
-                .disabled(!session.isConnected)
             }
         }
     }
