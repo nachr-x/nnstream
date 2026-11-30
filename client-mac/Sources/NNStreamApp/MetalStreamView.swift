@@ -149,6 +149,7 @@ final class MetalStreamNSView: NSView {
     private var remoteCursorVisible = true
     private var activeModifierFlags: NSEvent.ModifierFlags = []
     private var pressedRemoteKeys: [UInt16: WinKeyMapping] = [:]
+    private var commandPressedKeys: Set<UInt16> = []
     private var focusObservers: [NSObjectProtocol] = []
     private var localKeyMonitor: Any?
 
@@ -258,8 +259,9 @@ final class MetalStreamNSView: NSView {
         let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
         let kc = event.keyCode
 
-        // Always intercept Cmd+W while streaming and prompt before disconnecting (regardless of swapCommandToCtrl).
-        if mods == [.command] && kc == 0x0D {
+        // Intercept Cmd+W while streaming and prompt before disconnecting unless swapCommandToCtrl is enabled
+        // (when enabled, Cmd+W forwards to Windows as Ctrl+W to close tabs; disconnect stays on Option+Cmd+E or close button).
+        if !swapCommandToCtrl && mods == [.command] && kc == 0x0D {
             releaseAllPressedKeys()
             setRelativeMouseMode(false)
             onRequestCloseConfirm?()
@@ -274,9 +276,10 @@ final class MetalStreamNSView: NSView {
 
         // Forward all other Command+key combinations directly to Windows before mainMenu intercepts or beeps.
         if mods.contains(.command) {
-            reconcileModifiers(with: event.modifierFlags)
-            if let mapped = InputKeyMap.map(macKeyCode: kc, swapCommandToCtrl: swapCommandToCtrl) {
-                sendMappedKey(macKeyCode: kc, mapping: mapped, pressed: true)
+            if win.firstResponder !== self {
+                win.makeFirstResponder(self)
+            }
+            if forwardCommandKeyDown(event) {
                 return nil
             }
         }
@@ -723,6 +726,7 @@ final class MetalStreamNSView: NSView {
     func releaseAllPressedKeys() {
         let held = pressedRemoteKeys
         pressedRemoteKeys.removeAll()
+        commandPressedKeys.removeAll()
         activeModifierFlags = []
         guard !held.isEmpty, let core = core, core.isConnected else { return }
 
@@ -743,8 +747,62 @@ final class MetalStreamNSView: NSView {
         }
     }
 
+    /// Releases non-modifier keys that were pressed while Command was held down,
+    /// compensating for macOS AppKit suppressing keyUp events while Command is pressed.
+    private func releaseCommandPressedKeys() {
+        guard !commandPressedKeys.isEmpty else { return }
+        let keys = commandPressedKeys
+        commandPressedKeys.removeAll()
+        for code in keys {
+            if let heldMap = pressedRemoteKeys.removeValue(forKey: code),
+               let core = core, core.isConnected {
+                core.sendKeyScancode(heldMap.scancode, vkCode: heldMap.vk, pressed: false, extended: heldMap.extended)
+            }
+        }
+    }
+
+    /// Self-heal any modifier key currently held in macOS flags that Windows doesn't yet know is DOWN
+    /// (e.g. after Cmd+Tab back to the stream window, local shortcut reset, or transient responder shift).
+    private func ensureModifiersPressed(for flags: NSEvent.ModifierFlags) {
+        let checks: [(NSEvent.ModifierFlags, UInt16, UInt16)] = [
+            (.command, 0x37, 0x36),
+            (.control, 0x3B, 0x3E),
+            (.option, 0x3A, 0x3D),
+            (.shift, 0x38, 0x3C),
+        ]
+        for (flag, leftCode, rightCode) in checks where flags.contains(flag) {
+            if pressedRemoteKeys[leftCode] == nil && pressedRemoteKeys[rightCode] == nil {
+                if let mapped = InputKeyMap.map(macKeyCode: leftCode, swapCommandToCtrl: swapCommandToCtrl) {
+                    sendMappedKey(macKeyCode: leftCode, mapping: mapped, pressed: true)
+                }
+            }
+        }
+    }
+
+    private func forwardCommandKeyDown(_ event: NSEvent) -> Bool {
+        let kc = event.keyCode
+        reconcileModifiers(with: event.modifierFlags)
+        ensureModifiersPressed(for: event.modifierFlags)
+        guard let mapped = InputKeyMap.map(macKeyCode: kc, swapCommandToCtrl: swapCommandToCtrl) else {
+            return false
+        }
+        // macOS suppresses keyUp while Command is held. If this is a fresh non-repeat press of a key
+        // already tracked as pressed, release it first so Windows receives KF_REPEAT = 0 (critical for Ctrl+W / Ctrl+T).
+        if !event.isARepeat && pressedRemoteKeys[kc] != nil {
+            sendMappedKey(macKeyCode: kc, mapping: mapped, pressed: false)
+        }
+        if !Self.modifierMacKeyCodes.contains(kc) {
+            commandPressedKeys.insert(kc)
+        }
+        sendMappedKey(macKeyCode: kc, mapping: mapped, pressed: true)
+        return true
+    }
+
     /// Self-heal any modifier key whose physical macOS state is now UP while Windows still thinks it is DOWN.
     private func reconcileModifiers(with flags: NSEvent.ModifierFlags) {
+        if !flags.contains(.command) {
+            releaseCommandPressedKeys()
+        }
         let checks: [(NSEvent.ModifierFlags, [UInt16])] = [
             (.command, [0x37, 0x36]),
             (.control, [0x3B, 0x3E]),
@@ -774,8 +832,11 @@ final class MetalStreamNSView: NSView {
         if mods == [.option, .command] && (kc == 0x05 || kc == 0x1F || kc == 0x22 || kc == 0x0F || kc == 0x0E) { return true }
         // Native macOS Control+Command+F (Toggle Fullscreen)
         if mods == [.control, .command] && kc == 0x03 { return true }
-        // Essential macOS App shortcuts: Cmd+Q (Quit -> handled by AppDelegate guard), Cmd+H (Hide), Cmd+M (Minimize)
-        if mods == [.command] && (kc == 0x0C || kc == 0x04 || kc == 0x2E) { return true }
+        // Essential macOS App shortcuts: Cmd+Q (Quit -> handled by AppDelegate guard), and Cmd+H/M unless swapped to Ctrl+H/M.
+        if mods == [.command] {
+            if kc == 0x0C { return true }
+            if !swapCommandToCtrl && (kc == 0x04 || kc == 0x2E) { return true }
+        }
         return false
     }
 
@@ -796,9 +857,7 @@ final class MetalStreamNSView: NSView {
         // Forward Command+key combinations (e.g. Cmd+T/W/C/V when swapCommandToCtrl is enabled)
         // directly to Windows instead of letting AppKit beep or swallow them.
         if event.modifierFlags.contains(.command) {
-            reconcileModifiers(with: event.modifierFlags)
-            if let mapped = InputKeyMap.map(macKeyCode: event.keyCode, swapCommandToCtrl: swapCommandToCtrl) {
-                sendMappedKey(macKeyCode: event.keyCode, mapping: mapped, pressed: true)
+            if forwardCommandKeyDown(event) {
                 return true
             }
         }
@@ -807,6 +866,7 @@ final class MetalStreamNSView: NSView {
 
     override func keyDown(with event: NSEvent) {
         reconcileModifiers(with: event.modifierFlags)
+        ensureModifiersPressed(for: event.modifierFlags)
         guard let mapped = InputKeyMap.map(macKeyCode: event.keyCode, swapCommandToCtrl: swapCommandToCtrl) else {
             return
         }
@@ -815,14 +875,21 @@ final class MetalStreamNSView: NSView {
 
     override func keyUp(with event: NSEvent) {
         reconcileModifiers(with: event.modifierFlags)
-        guard let mapped = InputKeyMap.map(macKeyCode: event.keyCode, swapCommandToCtrl: swapCommandToCtrl) else {
+        let kc = event.keyCode
+        commandPressedKeys.remove(kc)
+        guard let mapped = InputKeyMap.map(macKeyCode: kc, swapCommandToCtrl: swapCommandToCtrl) else {
             return
         }
-        sendMappedKey(macKeyCode: event.keyCode, mapping: mapped, pressed: false)
+        if pressedRemoteKeys[kc] != nil {
+            sendMappedKey(macKeyCode: kc, mapping: mapped, pressed: false)
+        }
     }
 
     override func flagsChanged(with event: NSEvent) {
         let newFlags = event.modifierFlags
+        if !newFlags.contains(.command) {
+            releaseCommandPressedKeys()
+        }
         let keyCode = event.keyCode
         guard let mapped = InputKeyMap.map(macKeyCode: keyCode, swapCommandToCtrl: swapCommandToCtrl) else {
             reconcileModifiers(with: newFlags)

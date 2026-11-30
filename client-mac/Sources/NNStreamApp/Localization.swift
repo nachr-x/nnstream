@@ -213,8 +213,8 @@ struct L10n {
           "Enable gamepad passthrough (Xbox / PlayStation + rumble)")
     }
     var toggleSwapCmdCtrl: String {
-        t("将 Mac Command 键映射为 Windows Ctrl（日常操作习惯）",
-          "Map Mac Command key to Windows Ctrl")
+        t("互换 Command 与 Control 键（⌘ → Ctrl，⌃ → Win）",
+          "Swap Command and Control keys (⌘ → Ctrl, ⌃ → Win)")
     }
     var toggleClipboardSync: String {
         t("启用双向纯文本剪贴板同步（Mac ↔ Windows）",

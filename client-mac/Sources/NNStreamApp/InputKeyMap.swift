@@ -100,7 +100,9 @@ enum InputKeyMap {
                 ? WinKeyMapping(scancode: 0x5B, vk: 0x5B, extended: true)  // LWin
                 : WinKeyMapping(scancode: 0x1D, vk: 0xA2, extended: false) // LCtrl
         case 0x3E: // RControl
-            return WinKeyMapping(scancode: 0x1D, vk: 0xA3, extended: true)
+            return swapCommandToCtrl
+                ? WinKeyMapping(scancode: 0x5C, vk: 0x5C, extended: true)  // RWin
+                : WinKeyMapping(scancode: 0x1D, vk: 0xA3, extended: true)  // RCtrl
         case 0x37: // LCommand
             return swapCommandToCtrl
                 ? WinKeyMapping(scancode: 0x1D, vk: 0xA2, extended: false) // LCtrl
