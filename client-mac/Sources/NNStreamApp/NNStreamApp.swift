@@ -869,15 +869,6 @@ struct NNStreamApp: App {
                 .keyboardShortcut("g", modifiers: [.command, .option])
                 .disabled(!session.isConnected)
 
-                Button(session.showStatsHud ? l10n.menuHideHud : l10n.menuShowHud) {
-                    session.showStatsHud.toggle()
-                    if !session.showStatsHud {
-                        session.showStatsPopover = false
-                    }
-                }
-                .keyboardShortcut("o", modifiers: [.command, .option])
-                .disabled(!session.isConnected)
-
                 Button(l10n.menuShowStats) {
                     if session.showStatsHud {
                         session.showStatsPopover.toggle()
@@ -904,6 +895,20 @@ struct NNStreamApp: App {
                     appDelegate.toggleFullScreen()
                 }
                 .keyboardShortcut("f", modifiers: [.control, .command])
+
+                Toggle(
+                    l10n.menuShowHud,
+                    isOn: Binding(
+                        get: { session.showStatsHud },
+                        set: { enabled in
+                            session.showStatsHud = enabled
+                            if !enabled {
+                                session.showStatsPopover = false
+                            }
+                        }
+                    )
+                )
+                .keyboardShortcut("o", modifiers: [.command, .option])
 
                 Toggle(
                     l10n.menuClipboardSync,
@@ -1320,7 +1325,6 @@ struct ContentView: View {
                             Toggle(l10n.toggleLocalCursor, isOn: $session.localCursorEnabled)
                             Toggle(l10n.toggleGamepad, isOn: $session.gamepadEnabled)
                             Toggle(l10n.toggleSwapCmdCtrl, isOn: $session.swapCommandToCtrl)
-                            Toggle(l10n.toggleShowHud, isOn: $session.showStatsHud)
 
                             if !session.gamepadManager.connectedControllerNames.isEmpty {
                                 Text(l10n.detectedControllers(session.gamepadManager.connectedControllerNames.joined(separator: ", ")))

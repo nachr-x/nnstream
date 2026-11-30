@@ -53,7 +53,6 @@ struct L10n {
     var menuStreamControl: String { t("串流控制", "Stream") }
     var menuExitMouseLock: String { t("退出鼠标锁定模式", "Release Mouse Lock") }
     var menuEnterMouseLock: String { t("切换鼠标锁定模式", "Toggle Mouse Lock") }
-    var menuHideHud: String { t("隐藏左上角性能角标", "Hide Performance Pill") }
     var menuShowHud: String { t("显示左上角性能角标", "Show Performance Pill") }
     var menuShowStats: String { t("查看详细串流指标", "Show Stream Statistics") }
     var menuRequestIdr: String { t("强制刷新关键帧 (IDR)", "Request Keyframe (IDR)") }
@@ -218,10 +217,6 @@ struct L10n {
     var toggleSwapCmdCtrl: String {
         t("互换 Command 与 Control 键（⌘ → Ctrl，⌃ → Win）",
           "Swap Command and Control keys (⌘ → Ctrl, ⌃ → Win)")
-    }
-    var toggleShowHud: String {
-        t("串流时默认显示左上角精简性能卡片（点击展开详情，⌥⌘O 开关）",
-          "Show minimal performance pill while streaming (toggle with ⌥⌘O)")
     }
 
     func detectedControllers(_ names: String) -> String {
