@@ -77,7 +77,7 @@
 | `⌥⌘I` | Open detailed stream metrics & controls popover |
 | `⌥⌘R` | Force keyframe refresh (IDR) |
 | `⌥⌘E` | Disconnect |
-| `⌃⌘F` | Enter / exit full screen (available on home screen and while streaming; exits automatically on disconnect) |
+| `⌃⌘F` | Enter / exit full screen |
 
 ---
 
