@@ -10,16 +10,11 @@ This document outlines what `nnStream` already supports today, what is planned n
 
 - **High-Res & HDR / SDR**: Up to 5K, 30–144 Hz, 20–300 Mbps, with one-click switching between 10-bit HDR and standard SDR mode
 - **All-Vendor Hardware Encoding**: AMD (AMF), Intel (Arc / iGPU QSV), and NVIDIA (NVENC)
-- **Low-Latency Peripherals**: Zero-latency local hardware cursor, automatic FPS raw relative mouse lock (verified via `GetCursorInfo`), and Xbox / PlayStation controller passthrough with rumble
-- **Headless & Virtual Display (Win10 / Win11)**: Auto-selected WHQL-signed exclusive virtual primary display (Win10 `v0.15.10` / Win11 `v0.18.2`), instant display restore on disconnect with opt-in 5-min warm standby, multi-monitor primary capture & cursor mapping, and Windows system service (lock screen & UAC support)
+- **Low-Latency Peripherals**: Zero-latency local hardware cursor, automatic FPS raw relative mouse lock (verified via `GetCursorInfo`), full PC keyboard & numpad mapping with symmetric `⌘` / `⌃` swap, and Xbox / PlayStation controller passthrough with rumble
+- **Headless & Virtual Display (Win10 / Win11)**: Auto-selected WHQL-signed exclusive virtual primary display (Win10 `v0.15.10` / Win11 `v0.18.2`), instant display restore on disconnect with opt-in 5-min warm standby, multi-monitor primary capture & cursor mapping, and Windows system service (lock screen & UAC support, plus post-reboot display topology recovery)
 - **Network Resilience & Telemetry**: LAN Auto-MTU & RS-FEC, packet-loss IDR self-healing & smooth UDP pacing, and a pinnable stats overlay with 2-second rolling loss / FEC / drop metrics
-- **Multi-Device Profiles, Online Presence & Wake-on-LAN**: Saved multi-host sidebar with independent per-device stream settings, real-time foreground online status indicators (multi-Mac isolated UDP `Ping/Pong`), and multi-NIC Wake-on-LAN with automatic ARP MAC learning and per-device wake tracking
-
----
-
-## 📋 Planned
-
-- **Bidirectional Clipboard Sync**: Seamless text clipboard synchronization between macOS and Windows
+- **Multi-Device Profiles, Online Presence, WOL & Remote Power**: Saved multi-host sidebar with independent per-device stream settings, real-time foreground online status indicators (multi-Mac isolated UDP `Ping/Pong`), multi-NIC Wake-on-LAN with automatic ARP MAC learning and per-device wake tracking, and remote **Restart** / **Shut Down** controls
+- **Bidirectional Clipboard Sync & Full-Screen Workflow**: Real-time plain-text clipboard sync between macOS and Windows, `⌃⌘F` full-screen toggle, global Auto Full Screen on Connect option, and unified global client toggles under the top **Stream** menu
 
 ---
 

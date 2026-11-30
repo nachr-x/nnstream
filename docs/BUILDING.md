@@ -22,10 +22,10 @@ clang++ -std=c++20 -O2 -Ishared/include \
 
 ```bash
 # Build Release bundle -> dist/nnStream.app
-./scripts/build-mac-app.sh release --version 0.2.2
+./scripts/build-mac-app.sh release --version 0.2.3
 
-# Build read-only drag-to-install image -> dist/nnStream-0.2.2-arm64.dmg
-./packaging/macos/build-mac-dmg.sh --version 0.2.2
+# Build read-only drag-to-install image -> dist/nnStream-0.2.3-arm64.dmg
+./packaging/macos/build-mac-dmg.sh --version 0.2.3
 ```
 
 - Signs ad-hoc (`-`) by default; set `CODESIGN_IDENTITY="Developer ID Application: ..."` to sign with a Developer ID certificate.
@@ -57,9 +57,9 @@ cmake --build host-win\build
 
 ### 3.3 Build Windows One-Click Installer
 ```powershell
-.\packaging\windows\build-win-installer.ps1 -AppVersion 0.2.2
+.\packaging\windows\build-win-installer.ps1 -AppVersion 0.2.3
 ```
-Output: `dist\nnStream-Host-Setup-0.2.2-x64.exe`.
+Output: `dist\nnStream-Host-Setup-0.2.3-x64.exe`.
 
 ### 3.4 Manual Service Commands (Without Installer)
 ```powershell
@@ -77,9 +77,9 @@ nnstream-host.exe --set-autostart 0      # Disable boot autostart (1 = enable)
 ./scripts/build-icons.sh
 
 # Build macOS .dmg + remote Windows .exe (via SSH alias WIN_HOST) and dist/SHA256SUMS.txt
-./scripts/build-release.sh --version 0.2.2
+./scripts/build-release.sh --version 0.2.3
 
 # Single-platform builds
-./scripts/build-release.sh --version 0.2.2 --mac-only
-./scripts/build-release.sh --version 0.2.2 --win-only --win-host win
+./scripts/build-release.sh --version 0.2.3 --mac-only
+./scripts/build-release.sh --version 0.2.3 --win-only --win-host win
 ```

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_VERSION="${APP_VERSION:-0.2.2}"
+APP_VERSION="${APP_VERSION:-0.2.3}"
 APP_BUILD="${APP_BUILD:-1}"
 WIN_HOST="${WIN_HOST:-win}"
 BUILD_MAC=1
@@ -47,7 +47,7 @@ Usage: scripts/build-release.sh [options]
 Builds versioned release installers into dist/ and generates dist/SHA256SUMS.txt.
 
 Options:
-  --version <ver>       Release version (default: 0.2.2)
+  --version <ver>       Release version (default: 0.2.3)
   --build-number <num>  macOS CFBundleVersion (default: 1)
   --mac-only            Build only macOS .dmg locally
   --win-only            Sync & build only Windows .exe installer via SSH

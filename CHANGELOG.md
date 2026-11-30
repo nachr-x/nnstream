@@ -4,6 +4,19 @@
 
 All notable changes to `nnStream` are documented in this file.
 
+## [0.2.3] - 2026-11-30
+
+### Added & Improved
+- **Multi-Device Management**: Manage multiple Windows hosts from the macOS sidebar, with independent per-device settings for resolution, frame rate, bitrate, HDR, virtual display, and more.
+- **Wake-on-LAN**: Wake offline hosts in one click from macOS, automatically fill MAC addresses via ARP on connect, and track wake status per device.
+- **Live Online Presence**: Real-time online/offline status indicators via stateless UDP probes (isolated from active streaming sessions so multiple Macs never interfere with one another).
+- **Remote Power Control**: Right-click any online device in the macOS sidebar to **Restart** or **Shut Down** the remote Windows host directly.
+- **Bidirectional Clipboard Sync**: Real-time bidirectional plain-text clipboard sync between macOS and Windows (backward-compatible with `v0.2.2` hosts).
+- **Expanded Keyboard Mapping**: Added full mapping for navigation/editing keys, PC system keys, and the numeric keypad.
+- **Improved `⌘` / `⌃` Swap**: Refined symmetric `Command ↔ Control` swapping so `⌘W` / `⌘H` / `⌘M` forward properly to Windows, and fixed intermittent `⌘` shortcut drops.
+- **Full-Screen Improvements & Stream Menu Cleanup**: Fixed the `⌃⌘F` full-screen toggle, added a global **Auto Full Screen on Connect** option, kept the home screen strictly per-device, and unified global client toggles (**Show Performance Pill `⌥⌘O`**, **Bidirectional Clipboard Sync**, **Auto Full Screen on Connect**) under the top **Stream** menu.
+- **Windows Host Versioning & Reliability**: Injected unified app versioning into Windows executable metadata (`FileVersion` / `ProductVersion`), tray menu header/tooltip (`nnStream v0.2.3`), and `host.log` startup banners; hardened exclusive virtual display recovery after Windows reboot/logon, added a teardown-to-create cooldown, fixed service shutdown status handling, and improved graceful service stop waits during Windows installer upgrades.
+
 ## [0.2.2] - 2026-11-29
 
 ### Added & Improved
