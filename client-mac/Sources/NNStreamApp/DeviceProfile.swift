@@ -22,7 +22,6 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
     var localCursorEnabled: Bool
     var gamepadEnabled: Bool
     var swapCommandToCtrl: Bool
-    var clipboardSyncEnabled: Bool
 
     init(
         id: UUID = UUID(),
@@ -42,8 +41,7 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
         keepVirtualDisplayOnDisconnect: Bool = false,
         localCursorEnabled: Bool = true,
         gamepadEnabled: Bool = true,
-        swapCommandToCtrl: Bool = false,
-        clipboardSyncEnabled: Bool = true
+        swapCommandToCtrl: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -63,7 +61,6 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
         self.localCursorEnabled = localCursorEnabled
         self.gamepadEnabled = gamepadEnabled
         self.swapCommandToCtrl = swapCommandToCtrl
-        self.clipboardSyncEnabled = clipboardSyncEnabled
         sanitize()
     }
 
@@ -87,7 +84,6 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
         localCursorEnabled = try container.decodeIfPresent(Bool.self, forKey: .localCursorEnabled) ?? true
         gamepadEnabled = try container.decodeIfPresent(Bool.self, forKey: .gamepadEnabled) ?? true
         swapCommandToCtrl = try container.decodeIfPresent(Bool.self, forKey: .swapCommandToCtrl) ?? false
-        clipboardSyncEnabled = try container.decodeIfPresent(Bool.self, forKey: .clipboardSyncEnabled) ?? true
         sanitize()
     }
 

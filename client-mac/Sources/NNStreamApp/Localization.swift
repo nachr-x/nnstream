@@ -58,6 +58,7 @@ struct L10n {
     var menuShowStats: String { t("查看详细串流指标", "Show Stream Statistics") }
     var menuRequestIdr: String { t("强制刷新关键帧 (IDR)", "Request Keyframe (IDR)") }
     var menuClipboardSync: String { t("双向剪贴板同步", "Bidirectional Clipboard Sync") }
+    var menuAutoFullScreen: String { t("连接后自动全屏", "Auto Full Screen on Connect") }
     var menuOpenLog: String { t("打开运行日志", "Open Log File") }
     var menuEnterFullScreen: String { t("进入全屏", "Enter Full Screen") }
     var menuExitFullScreen: String { t("退出全屏", "Exit Full Screen") }
@@ -217,10 +218,6 @@ struct L10n {
     var toggleSwapCmdCtrl: String {
         t("互换 Command 与 Control 键（⌘ → Ctrl，⌃ → Win）",
           "Swap Command and Control keys (⌘ → Ctrl, ⌃ → Win)")
-    }
-    var toggleClipboardSync: String {
-        t("启用双向纯文本剪贴板同步（Mac ↔ Windows）",
-          "Enable bidirectional plain-text clipboard sync (Mac ↔ Windows)")
     }
     var toggleShowHud: String {
         t("串流时默认显示左上角精简性能卡片（点击展开详情，⌥⌘O 开关）",

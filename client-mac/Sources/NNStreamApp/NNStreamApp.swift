@@ -14,6 +14,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var isShowingQuitAlert = false
     private var isEnteringFullScreen = false
     private var isExitingFullScreen = false
+    private var pendingExitFullScreenAfterEnter = false
+    private var pendingEnterFullScreenAfterExit = false
     private var isTerminatingApp = false
     private var justDismissedCloseSheet = false
 
@@ -191,6 +193,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.session?.isFullScreen = true
                     self.hookCloseButton(for: win)
                     self.pruneMainMenu()
+                    if self.pendingExitFullScreenAfterEnter {
+                        self.pendingExitFullScreenAfterEnter = false
+                        if self.session?.isConnected != true {
+                            self.exitFullScreenIfNeeded()
+                            return
+                        }
+                    }
                     if let session = self.session,
                        session.isConnected,
                        win.attachedSheet == nil,
@@ -221,6 +230,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.session?.isFullScreen = false
                     self.hookCloseButton(for: win)
                     self.pruneMainMenu()
+                    if self.pendingEnterFullScreenAfterExit {
+                        self.pendingEnterFullScreenAfterExit = false
+                        if let session = self.session, session.isConnected, session.autoFullScreenOnConnect {
+                            self.enterFullScreenIfNeeded()
+                            return
+                        }
+                    }
                     if let session = self.session,
                        session.isConnected,
                        win.attachedSheet == nil,
@@ -555,9 +571,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         win.toggleFullScreen(nil)
     }
 
+    /// Automatically enters macOS native full screen when a stream connects and the global option is enabled.
+    func enterFullScreenIfNeeded() {
+        pendingExitFullScreenAfterEnter = false
+        guard let session = session,
+              session.isConnected,
+              session.autoFullScreenOnConnect else {
+            pendingEnterFullScreenAfterExit = false
+            return
+        }
+        guard !isShowingCloseAlert && !isShowingQuitAlert && !isTerminatingApp else { return }
+        guard let win = resolveMainWindow() else { return }
+
+        if isExitingFullScreen {
+            pendingEnterFullScreenAfterExit = true
+            return
+        }
+
+        guard !win.styleMask.contains(.fullScreen), !isEnteringFullScreen else { return }
+
+        // Avoid stealing focus or triggering invalid transitions when the app is hidden, backgrounded, or miniaturized.
+        guard NSApp.isActive,
+              !NSApp.isHidden,
+              win.isVisible,
+              !win.isMiniaturized,
+              win.attachedSheet == nil else {
+            ClientLogger.shared.info("Auto full screen skipped (window not active/visible or sheet attached)")
+            return
+        }
+
+        isEnteringFullScreen = true
+        session.metalView.releaseAllPressedKeys()
+        ClientLogger.shared.info("Stream connected with auto full screen enabled: entering full screen")
+        win.toggleFullScreen(nil)
+
+        // Safety reset in case AppKit declines or drops the enter full-screen transition.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.isEnteringFullScreen = false
+        }
+    }
+
     /// Automatically exits macOS native full screen when returning from an active stream
     /// back to the home screen so the setup panel is shown in its normal window frame.
     func exitFullScreenIfNeeded() {
+        pendingEnterFullScreenAfterExit = false
         // Quit flow already owns exiting full screen and termination cleanup.
         guard !isShowingQuitAlert && !isTerminatingApp else {
             justDismissedCloseSheet = false
@@ -570,6 +627,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let hadSheet = justDismissedCloseSheet || (win.attachedSheet != nil)
         justDismissedCloseSheet = false
+
+        if isEnteringFullScreen {
+            pendingExitFullScreenAfterEnter = true
+            return
+        }
 
         guard win.styleMask.contains(.fullScreen), !isExitingFullScreen else { return }
 
@@ -846,11 +908,13 @@ struct NNStreamApp: App {
                 Toggle(
                     l10n.menuClipboardSync,
                     isOn: Binding(
-                        get: { session.clipboardSyncEnabled },
+                        get: { session.isConnected ? (session.clipboardSyncEnabled && session.hostSupportsClipboardText) : session.clipboardSyncEnabled },
                         set: { session.setClipboardSyncEnabledLive($0) }
                     )
                 )
-                .disabled(!session.isConnected || !session.hostSupportsClipboardText)
+                .disabled(session.isConnected && !session.hostSupportsClipboardText)
+
+                Toggle(l10n.menuAutoFullScreen, isOn: $session.autoFullScreenOnConnect)
 
                 Divider()
 
@@ -969,7 +1033,9 @@ struct ContentView: View {
             session.statusBar.update(connected: connected, session: session)
             DispatchQueue.main.async {
                 appDelegate.pruneMainMenu()
-                if wasConnected && !connected {
+                if !wasConnected && connected && session.autoFullScreenOnConnect {
+                    appDelegate.enterFullScreenIfNeeded()
+                } else if wasConnected && !connected {
                     appDelegate.exitFullScreenIfNeeded()
                 }
             }
@@ -1254,7 +1320,6 @@ struct ContentView: View {
                             Toggle(l10n.toggleLocalCursor, isOn: $session.localCursorEnabled)
                             Toggle(l10n.toggleGamepad, isOn: $session.gamepadEnabled)
                             Toggle(l10n.toggleSwapCmdCtrl, isOn: $session.swapCommandToCtrl)
-                            Toggle(l10n.toggleClipboardSync, isOn: $session.clipboardSyncEnabled)
                             Toggle(l10n.toggleShowHud, isOn: $session.showStatsHud)
 
                             if !session.gamepadManager.connectedControllerNames.isEmpty {

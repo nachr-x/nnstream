@@ -60,6 +60,8 @@ enum ResolutionPreset: String, CaseIterable, Identifiable {
 private enum PrefsKey {
     static let language = "nn.language"
     static let showStatsHud = "nn.showStatsHud"
+    static let autoFullScreenOnConnect = "nn.autoFullScreenOnConnect"
+    static let clipboardSyncEnabled = "nn.clipboardSyncEnabled"
     static let devices = "nn.devices"
     static let selectedDeviceId = "nn.selectedDeviceId"
 
@@ -181,10 +183,13 @@ final class StreamSession: ObservableObject {
         didSet { syncCurrentDeviceFromSession() }
     }
     @Published var clipboardSyncEnabled: Bool = true {
-        didSet { syncCurrentDeviceFromSession() }
+        didSet { savePref(clipboardSyncEnabled, forKey: PrefsKey.clipboardSyncEnabled) }
     }
     @Published var showStatsHud: Bool = true {
         didSet { savePref(showStatsHud, forKey: PrefsKey.showStatsHud) }
+    }
+    @Published var autoFullScreenOnConnect: Bool = false {
+        didSet { savePref(autoFullScreenOnConnect, forKey: PrefsKey.autoFullScreenOnConnect) }
     }
 
     // Live runtime state
@@ -320,7 +325,6 @@ final class StreamSession: ObservableObject {
         localCursorEnabled = device.localCursorEnabled
         gamepadEnabled = device.gamepadEnabled
         swapCommandToCtrl = device.swapCommandToCtrl
-        clipboardSyncEnabled = device.clipboardSyncEnabled
     }
 
     private func syncCurrentDeviceFromSession() {
@@ -346,8 +350,7 @@ final class StreamSession: ObservableObject {
             keepVirtualDisplayOnDisconnect: keepVirtualDisplayOnDisconnect,
             localCursorEnabled: localCursorEnabled,
             gamepadEnabled: gamepadEnabled,
-            swapCommandToCtrl: swapCommandToCtrl,
-            clipboardSyncEnabled: clipboardSyncEnabled
+            swapCommandToCtrl: swapCommandToCtrl
         )
         if current != updated {
             let hostChanged = current.trimmedHost != updated.trimmedHost
@@ -421,6 +424,12 @@ final class StreamSession: ObservableObject {
 
         if defaults.object(forKey: PrefsKey.showStatsHud) != nil {
             showStatsHud = defaults.bool(forKey: PrefsKey.showStatsHud)
+        }
+        if defaults.object(forKey: PrefsKey.autoFullScreenOnConnect) != nil {
+            autoFullScreenOnConnect = defaults.bool(forKey: PrefsKey.autoFullScreenOnConnect)
+        }
+        if defaults.object(forKey: PrefsKey.clipboardSyncEnabled) != nil {
+            clipboardSyncEnabled = defaults.bool(forKey: PrefsKey.clipboardSyncEnabled)
         }
 
         if let data = defaults.data(forKey: PrefsKey.devices),
