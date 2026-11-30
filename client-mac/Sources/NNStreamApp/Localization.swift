@@ -206,10 +206,6 @@ struct L10n {
         t("断开后保留虚拟显示器 5 分钟（快速重连）",
           "Keep virtual display for 5 min after disconnect")
     }
-    var toggleLocalCursor: String {
-        t("桌面本地零延迟硬件光标渲染（隐藏视频流光标）",
-          "Zero-latency local hardware cursor (hides cursor in video stream)")
-    }
     var toggleGamepad: String {
         t("启用手柄透传（自动适配 Xbox / PS5 手柄 + 震动回传）",
           "Enable gamepad passthrough (Xbox / PlayStation + rumble)")

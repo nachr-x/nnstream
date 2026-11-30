@@ -77,7 +77,6 @@ private enum PrefsKey {
     static let brightnessScale = "nn.brightnessScale"
     static let useVirtualDisplay = "nn.useVirtualDisplay"
     static let keepVirtualDisplayOnDisconnect = "nn.keepVirtualDisplayOnDisconnect"
-    static let localCursorEnabled = "nn.localCursorEnabled"
     static let gamepadEnabled = "nn.gamepadEnabled"
     static let swapCommandToCtrl = "nn.swapCommandToCtrl"
 }
@@ -171,9 +170,6 @@ final class StreamSession: ObservableObject {
         didSet { syncCurrentDeviceFromSession() }
     }
     @Published var keepVirtualDisplayOnDisconnect: Bool = false {
-        didSet { syncCurrentDeviceFromSession() }
-    }
-    @Published var localCursorEnabled: Bool = true {
         didSet { syncCurrentDeviceFromSession() }
     }
     @Published var gamepadEnabled: Bool = true {
@@ -322,7 +318,6 @@ final class StreamSession: ObservableObject {
         brightnessScale = device.brightnessScale
         useVirtualDisplay = device.useVirtualDisplay
         keepVirtualDisplayOnDisconnect = device.keepVirtualDisplayOnDisconnect
-        localCursorEnabled = device.localCursorEnabled
         gamepadEnabled = device.gamepadEnabled
         swapCommandToCtrl = device.swapCommandToCtrl
     }
@@ -348,7 +343,6 @@ final class StreamSession: ObservableObject {
             brightnessScale: brightnessScale,
             useVirtualDisplay: useVirtualDisplay,
             keepVirtualDisplayOnDisconnect: keepVirtualDisplayOnDisconnect,
-            localCursorEnabled: localCursorEnabled,
             gamepadEnabled: gamepadEnabled,
             swapCommandToCtrl: swapCommandToCtrl
         )
@@ -397,9 +391,6 @@ final class StreamSession: ObservableObject {
         }
         if defaults.object(forKey: PrefsKey.keepVirtualDisplayOnDisconnect) != nil {
             profile.keepVirtualDisplayOnDisconnect = defaults.bool(forKey: PrefsKey.keepVirtualDisplayOnDisconnect)
-        }
-        if defaults.object(forKey: PrefsKey.localCursorEnabled) != nil {
-            profile.localCursorEnabled = defaults.bool(forKey: PrefsKey.localCursorEnabled)
         }
         if defaults.object(forKey: PrefsKey.gamepadEnabled) != nil {
             profile.gamepadEnabled = defaults.bool(forKey: PrefsKey.gamepadEnabled)
@@ -901,7 +892,7 @@ final class StreamSession: ObservableObject {
             hdrEnabled: hdrEnabled,
             useVirtualDisplay: useVirtualDisplay,
             keepVirtualDisplayOnDisconnect: keepVirtualDisplayOnDisconnect,
-            localCursorEnabled: localCursorEnabled,
+            localCursorEnabled: true,
             audioEnabled: true,
             gamepadEnabled: gamepadEnabled,
             clipboardSyncEnabled: clipboardSyncEnabled

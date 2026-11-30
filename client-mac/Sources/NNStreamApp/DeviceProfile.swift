@@ -19,7 +19,6 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
     var brightnessScale: Double
     var useVirtualDisplay: Bool
     var keepVirtualDisplayOnDisconnect: Bool
-    var localCursorEnabled: Bool
     var gamepadEnabled: Bool
     var swapCommandToCtrl: Bool
 
@@ -39,7 +38,6 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
         brightnessScale: Double = 1.0,
         useVirtualDisplay: Bool = true,
         keepVirtualDisplayOnDisconnect: Bool = false,
-        localCursorEnabled: Bool = true,
         gamepadEnabled: Bool = true,
         swapCommandToCtrl: Bool = false
     ) {
@@ -58,7 +56,6 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
         self.brightnessScale = brightnessScale
         self.useVirtualDisplay = useVirtualDisplay
         self.keepVirtualDisplayOnDisconnect = keepVirtualDisplayOnDisconnect
-        self.localCursorEnabled = localCursorEnabled
         self.gamepadEnabled = gamepadEnabled
         self.swapCommandToCtrl = swapCommandToCtrl
         sanitize()
@@ -81,7 +78,6 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
         brightnessScale = try container.decodeIfPresent(Double.self, forKey: .brightnessScale) ?? 1.0
         useVirtualDisplay = try container.decodeIfPresent(Bool.self, forKey: .useVirtualDisplay) ?? true
         keepVirtualDisplayOnDisconnect = try container.decodeIfPresent(Bool.self, forKey: .keepVirtualDisplayOnDisconnect) ?? false
-        localCursorEnabled = try container.decodeIfPresent(Bool.self, forKey: .localCursorEnabled) ?? true
         gamepadEnabled = try container.decodeIfPresent(Bool.self, forKey: .gamepadEnabled) ?? true
         swapCommandToCtrl = try container.decodeIfPresent(Bool.self, forKey: .swapCommandToCtrl) ?? false
         sanitize()
