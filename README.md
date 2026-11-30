@@ -24,6 +24,10 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
+<br />
+
+<img src="assets/screenshots/macos-home-en.png" width="860" alt="nnStream macOS Client" />
+
 </div>
 
 ---
@@ -42,6 +46,12 @@
 - **Zero Web Dashboard Hassle**:
   - Install and run on Windows with no web dashboard to configure; resolution, refresh rate, bitrate, HDR, and input settings are saved per device in the Mac client.
   - Supports multi-device management, live online presence, one-click LAN Wake-on-LAN, and remote restart / shut down.
+
+<p align="center">
+  <img src="assets/screenshots/stream-gameplay-en.jpg" width="860" alt="nnStream 4K 120Hz 10-bit HDR Gameplay Streaming" />
+  <br />
+  <sub>4K 120Hz · 10-bit HDR LAN streaming — 9.8 ms end-to-end latency, 152.7 Mbps, 0% packet loss (RX 7900 XT AMF)</sub>
+</p>
 
 ---
 

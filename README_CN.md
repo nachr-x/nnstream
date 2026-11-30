@@ -24,6 +24,10 @@
   <a href="CHANGELOG_CN.md">更新日志</a>
 </p>
 
+<br />
+
+<img src="assets/screenshots/macos-home-zh.png" width="860" alt="nnStream macOS 客户端主界面" />
+
 </div>
 
 ---
@@ -42,6 +46,12 @@
 - **开箱即用，告别繁琐后台**：
   - Windows 端安装即用，无需折腾 Web 管理后台；分辨率、帧率、码率、HDR 等参数全部在 Mac 端按设备独立保存；
   - 支持多设备管理、实时在线状态检测、局域网 Wake-on-LAN 一键唤醒与远程重启/关机。
+
+<p align="center">
+  <img src="assets/screenshots/stream-gameplay-zh.jpg" width="860" alt="nnStream 4K 120Hz 10-bit HDR 实机串流画面" />
+  <br />
+  <sub>4K 120Hz · 10-bit HDR 局域网实机串流 —— 串流总延迟 9.8 ms，110.3 Mbps，0% 丢包（RX 7900 XT AMF）</sub>
+</p>
 
 ---
 
