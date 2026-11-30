@@ -32,7 +32,8 @@
 
 - **Sharp Picture & Silky Frame Rates**: Up to **1080p–5K**, **30–144 Hz**, **20–300 Mbps**, and **10-bit HDR** with accurate colors; toggle HDR off anytime for standard SDR displays.
 - **Native-Feel Mouse, Keyboard, Gamepads & Clipboard**:
-  - **Desktop Mode**: Native local hardware cursor rendering on macOS with sharp Retina scaling and zero lag.
+  - **Dual-Mode Mouse**: Uses the native macOS hardware cursor on the desktop for crisp, smooth tracking; automatically locks the pointer and bypasses macOS acceleration in FPS/3D games for native Windows mouse feel (`⌥⌘G` to toggle manually).
+  - **Full Keyboard Support**: Complete PC key mapping with optional symmetric `⌘` / `⌃` swap for macOS-friendly shortcuts.
   - **Plug-and-Play Controllers**: Xbox / PS5 / PS4 controllers pass through as a native virtual Xbox 360 gamepad on Windows with rumble feedback.
   - **Bidirectional Clipboard**: Real-time plain-text clipboard sync between macOS and Windows.
 - **Built for Headless PCs & Everyday Use**:
