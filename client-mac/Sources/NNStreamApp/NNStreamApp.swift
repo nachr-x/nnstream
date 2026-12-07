@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pendingEnterFullScreenAfterExit = false
     private var isTerminatingApp = false
     private var justDismissedCloseSheet = false
+    private var isMenuPruneScheduled = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Prevent AppKit from auto-injecting Dictation / Emoji items into the trimmed Edit menu.
@@ -92,6 +93,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         removeAppLifecycleObservers()
     }
 
+    func applicationWillUpdate(_ notification: Notification) {
+        guard let items = NSApp.mainMenu?.items else { return }
+        for (idx, item) in items.enumerated() {
+            if idx == 0 { continue }
+            guard let sub = item.submenu else { continue }
+            if isCustomStreamMenu(item: item, submenu: sub)
+                || isEditMenu(sub, item: item)
+                || isWindowMenu(sub, item: item) {
+                continue
+            }
+            if isHelpMenu(sub, item: item)
+                || isFileMenu(sub, item: item)
+                || isFormatMenu(sub, item: item)
+                || isViewMenu(sub, item: item) {
+                pruneMainMenu()
+                return
+            }
+        }
+    }
+
+    private func schedulePruneMainMenu() {
+        guard !isMenuPruneScheduled else { return }
+        isMenuPruneScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.isMenuPruneScheduled = false
+            self.pruneMainMenu()
+        }
+    }
+
     private func installAppLifecycleObservers() {
         removeAppLifecycleObservers()
         let nc = NotificationCenter.default
@@ -131,7 +162,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.session?.setAppForegroundActive(NSApp.isActive)
             }
         }
-        appLifecycleObservers = [activeObs, resignObs, hideObs, unhideObs]
+        let menuAddObs = nc.addObserver(
+            forName: NSMenu.didAddItemNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            Task { @MainActor in
+                guard let self = self,
+                      let menu = note.object as? NSMenu,
+                      menu === NSApp.mainMenu else {
+                    return
+                }
+                self.schedulePruneMainMenu()
+            }
+        }
+        appLifecycleObservers = [activeObs, resignObs, hideObs, unhideObs, menuAddObs]
     }
 
     private func removeAppLifecycleObservers() {
@@ -260,15 +305,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         if isEditMenu(menu) {
             trimEditMenu(menu)
-        } else if isViewMenu(menu) {
-            trimViewMenu(menu)
         } else if isWindowMenu(menu) {
             trimWindowMenu(menu)
         }
     }
 
-    /// Removes unused SwiftUI/AppKit default top-level menus (File, Help) and trims Edit / View / Window
-    /// down to practical items while keeping Cmd+W routed through our close confirmation guard.
+    /// Removes unused SwiftUI/AppKit default top-level menus (File, Format, View, Help) and trims
+    /// Edit / Window down to practical items while keeping Cmd+W routed through our close confirmation guard.
     func pruneMainMenu() {
         guard let mainMenu = NSApp.mainMenu else { return }
 
@@ -279,81 +322,119 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let sub = item.submenu else { continue }
 
             // Preserve our custom Stream control menu intact.
-            if sub.title == "串流控制" || sub.title == "Stream" {
+            if isCustomStreamMenu(item: item, submenu: sub) {
                 continue
             }
 
-            if isHelpMenu(sub) {
+            if isHelpMenu(sub, item: item) {
                 toRemove.append(item)
                 NSApp.helpMenu = nil
                 continue
             }
 
-            if isFileMenu(sub) {
+            if isFileMenu(sub, item: item) {
                 toRemove.append(item)
                 continue
             }
 
-            if isEditMenu(sub) {
+            if isFormatMenu(sub, item: item) {
+                toRemove.append(item)
+                continue
+            }
+
+            if isEditMenu(sub, item: item) {
                 trimEditMenu(sub)
                 sub.delegate = self
                 continue
             }
 
-            if isViewMenu(sub) {
-                trimViewMenu(sub)
-                if sub.items.isEmpty {
-                    toRemove.append(item)
-                } else {
-                    sub.delegate = self
-                }
+            if isViewMenu(sub, item: item) {
+                toRemove.append(item)
                 continue
             }
 
-            if isWindowMenu(sub) {
+            if isWindowMenu(sub, item: item) {
                 trimWindowMenu(sub)
                 sub.delegate = self
                 continue
             }
         }
 
-        for item in toRemove {
-            mainMenu.removeItem(item)
+        if !toRemove.isEmpty {
+            let removedNames = toRemove.map { item in
+                let subTitle = item.submenu?.title ?? ""
+                return subTitle.isEmpty ? item.title : subTitle
+            }
+            for item in toRemove {
+                mainMenu.removeItem(item)
+            }
+            let remainingNames = mainMenu.items.map { item in
+                let subTitle = item.submenu?.title ?? ""
+                return subTitle.isEmpty ? item.title : subTitle
+            }
+            ClientLogger.shared.info(
+                "Pruned top-level menus: removed=[\(removedNames.joined(separator: ", "))], remaining=[\(remainingNames.joined(separator: ", "))]"
+            )
         }
 
         recursivelyHookCloseMenu(in: mainMenu)
     }
 
-    private func isWindowMenu(_ menu: NSMenu) -> Bool {
+    private func matchesMenuTitle(_ item: NSMenuItem?, submenu: NSMenu, titles: Set<String>) -> Bool {
+        if titles.contains(submenu.title) { return true }
+        if let itemTitle = item?.title, titles.contains(itemTitle) { return true }
+        return false
+    }
+
+    private func isCustomStreamMenu(item: NSMenuItem?, submenu: NSMenu) -> Bool {
+        matchesMenuTitle(item, submenu: submenu, titles: ["串流控制", "Stream"])
+    }
+
+    private func isWindowMenu(_ menu: NSMenu, item: NSMenuItem? = nil) -> Bool {
         if NSApp.windowsMenu === menu { return true }
+        let titles: Set<String> = ["Window", "窗口", "視窗"]
+        if matchesMenuTitle(item, submenu: menu, titles: titles) { return true }
         return menu.items.contains { $0.action == #selector(NSWindow.performMiniaturize(_:)) }
     }
 
-    private func isFileMenu(_ menu: NSMenu) -> Bool {
-        if isWindowMenu(menu) { return false }
+    private func isFileMenu(_ menu: NSMenu, item: NSMenuItem? = nil) -> Bool {
+        if isWindowMenu(menu, item: item) { return false }
         let titles: Set<String> = ["File", "文件", "檔案"]
-        if titles.contains(menu.title) { return true }
+        if matchesMenuTitle(item, submenu: menu, titles: titles) { return true }
         return menu.items.contains { $0.action == #selector(NSWindow.performClose(_:)) }
     }
 
-    private func isHelpMenu(_ menu: NSMenu) -> Bool {
+    private func isHelpMenu(_ menu: NSMenu, item: NSMenuItem? = nil) -> Bool {
         if NSApp.helpMenu === menu { return true }
         let titles: Set<String> = ["Help", "帮助", "輔助說明"]
-        if titles.contains(menu.title) { return true }
+        if matchesMenuTitle(item, submenu: menu, titles: titles) { return true }
         return menu.items.contains { $0.action == #selector(NSApplication.showHelp(_:)) }
     }
 
-    private func isEditMenu(_ menu: NSMenu) -> Bool {
+    private func isEditMenu(_ menu: NSMenu, item: NSMenuItem? = nil) -> Bool {
         let titles: Set<String> = ["Edit", "编辑", "編輯"]
-        if titles.contains(menu.title) { return true }
+        if matchesMenuTitle(item, submenu: menu, titles: titles) { return true }
         return menu.items.contains {
             $0.action == #selector(NSText.copy(_:)) || $0.action == #selector(NSText.paste(_:))
         }
     }
 
-    private func isViewMenu(_ menu: NSMenu) -> Bool {
-        let titles: Set<String> = ["View", "显示", "顯示方式"]
-        if titles.contains(menu.title) { return true }
+    private func isFormatMenu(_ menu: NSMenu, item: NSMenuItem? = nil) -> Bool {
+        let titles: Set<String> = ["Format", "格式"]
+        if matchesMenuTitle(item, submenu: menu, titles: titles) { return true }
+        return menu.items.contains { subItem in
+            if let sub = subItem.submenu {
+                let subTitles: Set<String> = ["Font", "Text", "字体", "字體", "文本", "文字"]
+                if subTitles.contains(sub.title) { return true }
+            }
+            return subItem.action == #selector(NSFontManager.orderFrontFontPanel(_:))
+                || subItem.action == #selector(NSText.alignLeft(_:))
+        }
+    }
+
+    private func isViewMenu(_ menu: NSMenu, item: NSMenuItem? = nil) -> Bool {
+        let titles: Set<String> = ["View", "显示", "顯示方式", "檢視"]
+        if matchesMenuTitle(item, submenu: menu, titles: titles) { return true }
         return menu.items.contains { $0.action == #selector(NSWindow.toggleFullScreen(_:)) }
     }
 
@@ -370,16 +451,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let act = item.action, allowedSelectors.contains(act) else {
                 menu.removeItem(item)
                 continue
-            }
-        }
-        normalizeSeparators(in: menu)
-    }
-
-    private func trimViewMenu(_ menu: NSMenu) {
-        for item in menu.items {
-            if item.isSeparatorItem { continue }
-            if item.action != #selector(NSWindow.toggleFullScreen(_:)) {
-                menu.removeItem(item)
             }
         }
         normalizeSeparators(in: menu)
