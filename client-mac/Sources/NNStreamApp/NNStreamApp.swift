@@ -1012,12 +1012,23 @@ struct ContentView: View {
 
                             if session.showStatsPopover {
                                 StreamStatsPopover(session: session, showPinButton: true)
-                                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .background(
+                                        VisualEffectBackground(material: .hudWindow, cornerRadius: 12)
+                                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    )
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .strokeBorder(.white.opacity(0.14), lineWidth: 0.75)
+                                            .strokeBorder(
+                                                LinearGradient(
+                                                    colors: [.white.opacity(0.24), .white.opacity(0.08)],
+                                                    startPoint: .top,
+                                                    endPoint: .bottom
+                                                ),
+                                                lineWidth: 0.75
+                                            )
                                     )
-                                    .shadow(color: .black.opacity(0.35), radius: 14, x: 0, y: 6)
+                                    .shadow(color: .black.opacity(0.35), radius: 16, x: 0, y: 8)
+                                    .environment(\.colorScheme, .dark)
                             }
                         }
                         .padding(12)
@@ -1067,27 +1078,42 @@ struct ContentView: View {
     private var minimalHudPill: some View {
         HStack(spacing: 8) {
             Text(String(format: "%.0f FPS", session.stats.fps))
-                .fontWeight(.medium)
             Text("·")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.white.opacity(0.55))
             Text(session.formattedTotalLatency)
             Text("·")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.white.opacity(0.55))
             Text(String(format: "%.0f Mbps", session.stats.bitrateMbps))
             if session.relativeMouseActive {
                 Text("·")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.white.opacity(0.55))
                 Image(systemName: "computermouse.fill")
                     .font(.system(size: 10))
                     .foregroundStyle(.green)
             }
         }
-        .font(.system(size: 11, design: .monospaced))
-        .foregroundStyle(.primary.opacity(0.85))
+        .font(.system(size: 11, weight: .medium, design: .monospaced))
+        .foregroundStyle(.white.opacity(0.96))
+        .shadow(color: .black.opacity(0.35), radius: 1.5, x: 0, y: 0.5)
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 0.5))
+        .background(
+            VisualEffectBackground(material: .hudWindow, isCapsule: true)
+                .clipShape(Capsule())
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [.white.opacity(0.28), .white.opacity(0.10)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.75
+                )
+        )
+        .shadow(color: .black.opacity(0.28), radius: 8, x: 0, y: 3)
+        .environment(\.colorScheme, .dark)
     }
 
     private var setupPanel: some View {
@@ -1671,6 +1697,50 @@ struct ContentView: View {
         default:
             return .secondary
         }
+    }
+}
+
+private final class RoundedVisualEffectView: NSVisualEffectView {
+    var cornerRadius: CGFloat = 0
+    var isCapsule: Bool = false
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func layout() {
+        super.layout()
+        wantsLayer = true
+        layer?.masksToBounds = true
+        layer?.cornerCurve = .continuous
+        layer?.cornerRadius = isCapsule ? (bounds.height * 0.5) : cornerRadius
+    }
+}
+
+private struct VisualEffectBackground: NSViewRepresentable {
+    let material: NSVisualEffectView.Material
+    var cornerRadius: CGFloat = 0
+    var isCapsule: Bool = false
+
+    func makeNSView(context: Context) -> RoundedVisualEffectView {
+        let view = RoundedVisualEffectView()
+        view.material = material
+        view.blendingMode = .withinWindow
+        view.state = .active
+        view.appearance = NSAppearance(named: .darkAqua)
+        view.cornerRadius = cornerRadius
+        view.isCapsule = isCapsule
+        return view
+    }
+
+    func updateNSView(_ nsView: RoundedVisualEffectView, context: Context) {
+        nsView.material = material
+        nsView.blendingMode = .withinWindow
+        nsView.state = .active
+        nsView.appearance = NSAppearance(named: .darkAqua)
+        nsView.cornerRadius = cornerRadius
+        nsView.isCapsule = isCapsule
+        nsView.needsLayout = true
     }
 }
 
