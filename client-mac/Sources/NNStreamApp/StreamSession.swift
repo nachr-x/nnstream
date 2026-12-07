@@ -1069,8 +1069,7 @@ final class StreamSession: ObservableObject {
                     self.devices[idx].lastGpuName = self.serverGpuName
                     self.saveDevices()
                 }
-                if let idx = self.devices.firstIndex(where: { $0.id == connectingDeviceId }),
-                   self.devices[idx].trimmedMacAddress.isEmpty {
+                if self.devices.contains(where: { $0.id == connectingDeviceId }) {
                     DispatchQueue.global(qos: .utility).async { [weak self] in
                         guard let learnedMac = NNStreamClientCore.lookupArpMac(forHost: targetHost) else {
                             return
@@ -1078,9 +1077,11 @@ final class StreamSession: ObservableObject {
                         Task { @MainActor [weak self] in
                             guard let self = self,
                                   let latestIdx = self.devices.firstIndex(where: { $0.id == connectingDeviceId }),
-                                  self.devices[latestIdx].trimmedMacAddress.isEmpty else {
+                                  self.devices[latestIdx].trimmedHost == targetHost,
+                                  self.devices[latestIdx].normalizedMacAddress != learnedMac else {
                                 return
                             }
+                            let previousMac = self.devices[latestIdx].trimmedMacAddress
                             self.devices[latestIdx].macAddress = learnedMac
                             self.saveDevices()
                             if self.selectedDeviceId == connectingDeviceId {
@@ -1088,7 +1089,11 @@ final class StreamSession: ObservableObject {
                                 self.macAddress = learnedMac
                                 self.isSwitchingDevice = false
                             }
-                            ClientLogger.shared.info("Auto-learned MAC address \(learnedMac) for \(targetHost)")
+                            if previousMac.isEmpty {
+                                ClientLogger.shared.info("Auto-learned MAC address \(learnedMac) for \(targetHost)")
+                            } else {
+                                ClientLogger.shared.info("Auto-updated MAC address for \(targetHost): \(previousMac) -> \(learnedMac)")
+                            }
                         }
                     }
                 }
