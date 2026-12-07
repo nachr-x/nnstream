@@ -14,10 +14,13 @@ struct CursorUpdate {
     bool changed = false;
     bool visible = true;
     bool has_bitmap = false;
+    bool has_position = false;
     uint16_t width = 0;
     uint16_t height = 0;
     int16_t hotspot_x = 0;
     int16_t hotspot_y = 0;
+    uint16_t norm_x = 0;
+    uint16_t norm_y = 0;
     std::vector<uint8_t> bgra_pixels;
 };
 

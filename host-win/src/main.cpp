@@ -615,6 +615,12 @@ private:
 
             // Send hardware cursor shape/visibility change over reliable TCP for 0ms local macOS cursor.
             if (local_cursor && frame.cursor.changed) {
+                if (frame.cursor.has_position) {
+                    nn::proto::CursorPositionSync cpos{};
+                    cpos.norm_x = frame.cursor.norm_x;
+                    cpos.norm_y = frame.cursor.norm_y;
+                    server_.SendCursorPosition(cpos);
+                }
                 nn::proto::CursorShapeHeader chdr{};
                 chdr.visible = frame.cursor.visible ? 1 : 0;
                 chdr.has_bitmap = frame.cursor.has_bitmap ? 1 : 0;

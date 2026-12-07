@@ -668,6 +668,14 @@ static NSString *LocText(NSString *zh, NSString *en) {
                             ch.hotspot_y,
                             bitmap);
                 }
+            } else if (msgType == nn::proto::ControlMsgType::CursorPositionSync &&
+                       payload.size() == sizeof(nn::proto::CursorPositionSync)) {
+                nn::proto::CursorPositionSync cp{};
+                std::memcpy(&cp, payload.data(), sizeof(cp));
+                NNCursorPositionHandler handler = strong.onCursorPosition;
+                if (handler) {
+                    handler(cp.norm_x, cp.norm_y);
+                }
             } else if (msgType == nn::proto::ControlMsgType::GamepadRumble &&
                        payload.size() == sizeof(nn::proto::GamepadRumble)) {
                 nn::proto::GamepadRumble r{};

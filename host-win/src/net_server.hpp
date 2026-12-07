@@ -47,6 +47,7 @@ public:
     bool SendUdpToClient(const uint8_t* data, size_t len);
     bool SendControlMessage(nn::proto::ControlMsgType type, const void* payload, uint32_t payload_len);
     bool SendCursorShape(const nn::proto::CursorShapeHeader& hdr, const std::vector<uint8_t>& bgra_pixels);
+    bool SendCursorPosition(const nn::proto::CursorPositionSync& pos);
     bool SendGamepadRumble(const nn::proto::GamepadRumble& rumble);
     bool SendDisplayColorInfo(const nn::proto::DisplayColorInfo& info);
     bool SendClipboardText(const std::string& utf8_text);

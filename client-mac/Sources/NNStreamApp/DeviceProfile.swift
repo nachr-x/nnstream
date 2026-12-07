@@ -21,6 +21,7 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
     var keepVirtualDisplayOnDisconnect: Bool
     var gamepadEnabled: Bool
     var swapCommandToCtrl: Bool
+    var autoRelativeMouseEnabled: Bool
 
     init(
         id: UUID = UUID(),
@@ -39,7 +40,8 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
         useVirtualDisplay: Bool = true,
         keepVirtualDisplayOnDisconnect: Bool = false,
         gamepadEnabled: Bool = true,
-        swapCommandToCtrl: Bool = false
+        swapCommandToCtrl: Bool = false,
+        autoRelativeMouseEnabled: Bool = true
     ) {
         self.id = id
         self.name = name
@@ -58,6 +60,7 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
         self.keepVirtualDisplayOnDisconnect = keepVirtualDisplayOnDisconnect
         self.gamepadEnabled = gamepadEnabled
         self.swapCommandToCtrl = swapCommandToCtrl
+        self.autoRelativeMouseEnabled = autoRelativeMouseEnabled
         sanitize()
     }
 
@@ -80,6 +83,7 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
         keepVirtualDisplayOnDisconnect = try container.decodeIfPresent(Bool.self, forKey: .keepVirtualDisplayOnDisconnect) ?? false
         gamepadEnabled = try container.decodeIfPresent(Bool.self, forKey: .gamepadEnabled) ?? true
         swapCommandToCtrl = try container.decodeIfPresent(Bool.self, forKey: .swapCommandToCtrl) ?? false
+        autoRelativeMouseEnabled = try container.decodeIfPresent(Bool.self, forKey: .autoRelativeMouseEnabled) ?? true
         sanitize()
     }
 

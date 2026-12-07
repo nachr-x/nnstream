@@ -1323,6 +1323,7 @@ struct ContentView: View {
                             Toggle(l10n.toggleKeepVirtualDisplayOnDisconnect, isOn: $session.keepVirtualDisplayOnDisconnect)
                                 .disabled(!session.useVirtualDisplay)
                             Toggle(l10n.toggleGamepad, isOn: $session.gamepadEnabled)
+                            Toggle(l10n.toggleAutoMouseLock, isOn: $session.autoRelativeMouseEnabled)
                             Toggle(l10n.toggleSwapCmdCtrl, isOn: $session.swapCommandToCtrl)
 
                             if !session.gamepadManager.connectedControllerNames.isEmpty {

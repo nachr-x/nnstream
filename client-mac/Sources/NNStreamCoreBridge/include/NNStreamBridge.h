@@ -63,6 +63,8 @@ typedef void (^NNCursorShapeHandler)(BOOL visible,
                                      int16_t hotspotY,
                                      NSData * _Nullable bgraData);
 
+typedef void (^NNCursorPositionHandler)(uint16_t normX, uint16_t normY);
+
 typedef void (^NNGamepadRumbleHandler)(uint8_t controllerIndex,
                                        uint8_t largeMotor,
                                        uint8_t smallMotor);
@@ -85,6 +87,7 @@ typedef void (^NNDisconnectHandler)(NSString *reason);
 @property (nonatomic, copy, nullable) NNVideoFrameHandler onVideoFrame;
 @property (nonatomic, copy, nullable) NNAudioFrameHandler onAudioFrame;
 @property (nonatomic, copy, nullable) NNCursorShapeHandler onCursorShape;
+@property (nonatomic, copy, nullable) NNCursorPositionHandler onCursorPosition;
 @property (nonatomic, copy, nullable) NNGamepadRumbleHandler onGamepadRumble;
 @property (nonatomic, copy, nullable) NNDisplayColorInfoHandler onDisplayColorInfo;
 @property (nonatomic, copy, nullable) NNClipboardTextHandler onClipboardText;

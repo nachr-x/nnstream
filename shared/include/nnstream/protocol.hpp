@@ -40,6 +40,7 @@ enum class ControlMsgType : uint16_t {
     ClipboardText = 11,
     PowerAction = 12,
     PowerActionAck = 13,
+    CursorPositionSync = 14,
 };
 
 enum class UdpPacketType : uint8_t {
@@ -199,6 +200,16 @@ struct
     int16_t hotspot_x = 0;
     int16_t hotspot_y = 0;
     uint16_t reserved = 0;
+};
+
+struct
+#if !defined(_MSC_VER)
+    __attribute__((packed))
+#endif
+    CursorPositionSync {
+    uint16_t norm_x = 0; // 0..65535 relative to active stream display rect
+    uint16_t norm_y = 0;
+    uint32_t reserved = 0;
 };
 
 struct

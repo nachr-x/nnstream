@@ -178,6 +178,12 @@ final class StreamSession: ObservableObject {
     @Published var swapCommandToCtrl: Bool = false {
         didSet { syncCurrentDeviceFromSession() }
     }
+    @Published var autoRelativeMouseEnabled: Bool = true {
+        didSet {
+            syncCurrentDeviceFromSession()
+            metalView.autoRelativeMouseEnabled = autoRelativeMouseEnabled
+        }
+    }
     @Published var clipboardSyncEnabled: Bool = true {
         didSet { savePref(clipboardSyncEnabled, forKey: PrefsKey.clipboardSyncEnabled) }
     }
@@ -277,6 +283,7 @@ final class StreamSession: ObservableObject {
     init() {
         loadPreferences()
         metalView.core = core
+        metalView.autoRelativeMouseEnabled = autoRelativeMouseEnabled
         metalView.onRelativeModeChanged = { [weak self] active in
             Task { @MainActor in
                 self?.relativeMouseActive = active
@@ -320,6 +327,7 @@ final class StreamSession: ObservableObject {
         keepVirtualDisplayOnDisconnect = device.keepVirtualDisplayOnDisconnect
         gamepadEnabled = device.gamepadEnabled
         swapCommandToCtrl = device.swapCommandToCtrl
+        autoRelativeMouseEnabled = device.autoRelativeMouseEnabled
     }
 
     private func syncCurrentDeviceFromSession() {
@@ -344,7 +352,8 @@ final class StreamSession: ObservableObject {
             useVirtualDisplay: useVirtualDisplay,
             keepVirtualDisplayOnDisconnect: keepVirtualDisplayOnDisconnect,
             gamepadEnabled: gamepadEnabled,
-            swapCommandToCtrl: swapCommandToCtrl
+            swapCommandToCtrl: swapCommandToCtrl,
+            autoRelativeMouseEnabled: autoRelativeMouseEnabled
         )
         if current != updated {
             let hostChanged = current.trimmedHost != updated.trimmedHost
@@ -912,6 +921,7 @@ final class StreamSession: ObservableObject {
         stopPresenceMonitoring()
         hostAddress = targetHost
         metalView.swapCommandToCtrl = swapCommandToCtrl
+        metalView.autoRelativeMouseEnabled = autoRelativeMouseEnabled
         warmStandbyHost = nil
         warmStandbyExpiresAt = nil
         isConnecting = true
@@ -958,6 +968,10 @@ final class StreamSession: ObservableObject {
                 hotspotY: hy,
                 bgraData: bgra
             )
+        }
+
+        core.onCursorPosition = { [weak self] normX, normY in
+            self?.metalView.applyRemoteCursorPosition(normX: normX, normY: normY)
         }
 
         core.onGamepadRumble = { [weak self] idx, large, small in
@@ -1100,6 +1114,7 @@ final class StreamSession: ObservableObject {
 
     func applyLiveConfig() {
         metalView.swapCommandToCtrl = swapCommandToCtrl
+        metalView.autoRelativeMouseEnabled = autoRelativeMouseEnabled
         gamepadManager.setEnabled(gamepadEnabled)
         clipboardSync.setEnabled(clipboardSyncEnabled && hostSupportsClipboardText)
         if isConnected {

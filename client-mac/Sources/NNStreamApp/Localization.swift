@@ -214,6 +214,10 @@ struct L10n {
         t("互换 Command 与 Control 键（⌘ → Ctrl，⌃ → Win）",
           "Swap Command and Control keys (⌘ → Ctrl, ⌃ → Win)")
     }
+    var toggleAutoMouseLock: String {
+        t("自动锁定游戏鼠标（用于 3D / FPS 视角控制，非 3D 游戏按需关闭）",
+          "Auto lock mouse in games (for 3D/FPS camera control; disable for non-3D if needed)")
+    }
 
     func detectedControllers(_ names: String) -> String {
         isChinese ? "已检测到手柄：\(names)" : "Detected controllers: \(names)"

@@ -116,6 +116,20 @@ private struct RenderUniformsSwift {
 final class MetalStreamNSView: NSView {
     weak var core: NNStreamClientCore?
     var swapCommandToCtrl = false
+    var autoRelativeMouseEnabled: Bool = true {
+        didSet {
+            guard oldValue != autoRelativeMouseEnabled else { return }
+            if !autoRelativeMouseEnabled {
+                cancelDeferredRelativeLock()
+                if relativeMouseMode {
+                    setRelativeMouseMode(false, keepHiddenIfRemoteHidden: true)
+                }
+            } else if !remoteCursorVisible && !relativeMouseMode && !isLeftMouseDown &&
+                      NSApp.isActive && window?.isKeyWindow == true {
+                setRelativeMouseMode(true)
+            }
+        }
+    }
     var onRelativeModeChanged: ((Bool) -> Void)?
     var onRequestCloseConfirm: (() -> Void)?
     var onRequestToggleFullScreen: (() -> Void)?
@@ -146,8 +160,13 @@ final class MetalStreamNSView: NSView {
     private var renderScheduled = false
 
     private var relativeMouseMode = false
+    private var localCursorHidden = false
     private var currentRemoteCursor: NSCursor = .arrow
     private var remoteCursorVisible = true
+    private var isLeftMouseDown = false
+    private var leftMouseDownStartedInAbsoluteMode = false
+    private var deferredRelativeLockWorkItem: DispatchWorkItem?
+    private var pendingWarpNormalizedPos: CGPoint?
     private var activeModifierFlags: NSEvent.ModifierFlags = []
     private var pressedRemoteKeys: [UInt16: WinKeyMapping] = [:]
     private var commandPressedKeys: Set<UInt16> = []
@@ -301,7 +320,11 @@ final class MetalStreamNSView: NSView {
     /// Restores FPS relative mouse lock if the remote cursor is currently hidden (e.g. after cancelling an alert).
     func restoreRelativeMouseIfNeeded() {
         if !remoteCursorVisible && !relativeMouseMode && NSApp.isActive && window?.isKeyWindow == true {
-            setRelativeMouseMode(true)
+            if autoRelativeMouseEnabled && !isLeftMouseDown {
+                setRelativeMouseMode(true)
+            } else if !autoRelativeMouseEnabled {
+                setLocalCursorHidden(true)
+            }
         }
     }
 
@@ -331,15 +354,23 @@ final class MetalStreamNSView: NSView {
         // Only unlock mouse capture when switching away from nnStream to another Mac app,
         // NOT during fullscreen transitions (which would falsely unhide the macOS cursor over a game!).
         let appResign = nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.setRelativeMouseMode(false)
+            guard let self = self else { return }
+            self.isLeftMouseDown = false
+            self.leftMouseDownStartedInAbsoluteMode = false
+            self.cancelDeferredRelativeLock()
+            self.setRelativeMouseMode(false)
         }
         focusObservers.append(appResign)
 
         let becameKey = nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: win, queue: .main) { [weak self] _ in
             guard let self = self else { return }
             self.reconcileModifiers(with: NSEvent.modifierFlags)
-            if !self.remoteCursorVisible && !self.relativeMouseMode {
-                self.setRelativeMouseMode(true)
+            if !self.remoteCursorVisible && !self.relativeMouseMode && NSApp.isActive {
+                if self.autoRelativeMouseEnabled && !self.isLeftMouseDown {
+                    self.setRelativeMouseMode(true)
+                } else if !self.autoRelativeMouseEnabled {
+                    self.setLocalCursorHidden(true)
+                }
             }
         }
         focusObservers.append(becameKey)
@@ -347,7 +378,11 @@ final class MetalStreamNSView: NSView {
         let appActive = nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self = self else { return }
             if !self.remoteCursorVisible && !self.relativeMouseMode && self.window?.isKeyWindow == true {
-                self.setRelativeMouseMode(true)
+                if self.autoRelativeMouseEnabled && !self.isLeftMouseDown {
+                    self.setRelativeMouseMode(true)
+                } else if !self.autoRelativeMouseEnabled {
+                    self.setLocalCursorHidden(true)
+                }
             }
         }
         focusObservers.append(appActive)
@@ -474,6 +509,15 @@ final class MetalStreamNSView: NSView {
 
     // MARK: - Local Zero-Latency Hardware Cursor & Relative FPS Mouse Mode
 
+    func applyRemoteCursorPosition(normX: UInt16, normY: UInt16) {
+        DispatchQueue.main.async { [weak self] in
+            self?.pendingWarpNormalizedPos = CGPoint(
+                x: CGFloat(normX) / 65535.0,
+                y: CGFloat(normY) / 65535.0
+            )
+        }
+    }
+
     func applyRemoteCursor(visible: Bool,
                            hasBitmap: Bool,
                            width: UInt16,
@@ -485,13 +529,29 @@ final class MetalStreamNSView: NSView {
             guard let self = self else { return }
             self.remoteCursorVisible = visible
 
-            // Auto-enter raw relative FPS mode when Windows hides cursor (e.g., COD / Naraka / GTA5).
-            if !visible && !self.relativeMouseMode {
+            if !visible {
                 if NSApp.isActive {
-                    self.setRelativeMouseMode(true)
+                    if !self.autoRelativeMouseEnabled {
+                        self.cancelDeferredRelativeLock()
+                        self.setLocalCursorHidden(true)
+                    } else if !self.relativeMouseMode && self.isLeftMouseDown && self.leftMouseDownStartedInAbsoluteMode {
+                        // Games like Golden Spatula / TFT hide the OS cursor while dragging a piece in 2D space.
+                        // Keep 1:1 absolute mapping and only hide the local cursor until left mouse release confirms
+                        // whether this was a drag or a 3D camera lock.
+                        self.cancelDeferredRelativeLock()
+                        self.setLocalCursorHidden(true)
+                    } else if !self.relativeMouseMode {
+                        self.setRelativeMouseMode(true)
+                    }
                 }
-            } else if visible && self.relativeMouseMode {
-                self.setRelativeMouseMode(false)
+            } else {
+                self.cancelDeferredRelativeLock()
+                if self.relativeMouseMode {
+                    self.setRelativeMouseMode(false)
+                } else {
+                    self.pendingWarpNormalizedPos = nil
+                    self.setLocalCursorHidden(false)
+                }
             }
 
             if hasBitmap, let data = bgraData, width > 0, height > 0 {
@@ -512,7 +572,7 @@ final class MetalStreamNSView: NSView {
                                                 pointScale: scale) {
                     self.lastAppliedCursorScale = scale
                     self.currentRemoteCursor = cursor
-                    if !self.relativeMouseMode {
+                    if !self.relativeMouseMode && !self.localCursorHidden {
                         cursor.set()
                     }
                 }
@@ -547,13 +607,49 @@ final class MetalStreamNSView: NSView {
                                         pointScale: scale) {
             lastAppliedCursorScale = scale
             currentRemoteCursor = cursor
-            if !relativeMouseMode {
+            if !relativeMouseMode && !localCursorHidden {
                 cursor.set()
             }
         }
     }
 
+    private func cancelDeferredRelativeLock() {
+        deferredRelativeLockWorkItem?.cancel()
+        deferredRelativeLockWorkItem = nil
+    }
+
+    private func setLocalCursorHidden(_ hidden: Bool) {
+        guard localCursorHidden != hidden else { return }
+        localCursorHidden = hidden
+        if hidden {
+            NSCursor.hide()
+        } else {
+            NSCursor.unhide()
+            currentRemoteCursor.set()
+        }
+    }
+
+    private func warpLocalCursor(toNormalized ptNorm: CGPoint) {
+        guard let win = window,
+              bounds.width > 0,
+              bounds.height > 0,
+              let primaryScreen = NSScreen.screens.first else {
+            return
+        }
+        let nx = max(0.0, min(1.0, ptNorm.x))
+        let ny = max(0.0, min(1.0, ptNorm.y))
+        let viewPt = NSPoint(x: nx * bounds.width, y: (1.0 - ny) * bounds.height)
+        let winPt = convert(viewPt, to: nil)
+        let screenPt = win.convertPoint(toScreen: winPt)
+        let cgPt = CGPoint(x: screenPt.x, y: primaryScreen.frame.height - screenPt.y)
+        CGWarpMouseCursorPosition(cgPt)
+    }
+
     func resetCursorState() {
+        cancelDeferredRelativeLock()
+        isLeftMouseDown = false
+        leftMouseDownStartedInAbsoluteMode = false
+        pendingWarpNormalizedPos = nil
         remoteCursorVisible = true
         cachedCursorShape = nil
         lastAppliedCursorScale = 0
@@ -561,22 +657,38 @@ final class MetalStreamNSView: NSView {
         setRelativeMouseMode(false)
     }
 
-    func setRelativeMouseMode(_ enabled: Bool) {
-        guard relativeMouseMode != enabled else { return }
-        relativeMouseMode = enabled
+    func setRelativeMouseMode(_ enabled: Bool, keepHiddenIfRemoteHidden: Bool = false) {
+        cancelDeferredRelativeLock()
         if enabled {
-            CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
-            NSCursor.hide()
+            pendingWarpNormalizedPos = nil
+            if !relativeMouseMode {
+                relativeMouseMode = true
+                CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+                setLocalCursorHidden(true)
+                onRelativeModeChanged?(true)
+            } else {
+                setLocalCursorHidden(true)
+            }
         } else {
-            CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
-            NSCursor.unhide()
-            currentRemoteCursor.set()
+            if relativeMouseMode {
+                relativeMouseMode = false
+                if let warpPt = pendingWarpNormalizedPos {
+                    pendingWarpNormalizedPos = nil
+                    warpLocalCursor(toNormalized: warpPt)
+                }
+                CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+                onRelativeModeChanged?(false)
+            }
+            if keepHiddenIfRemoteHidden && !remoteCursorVisible && NSApp.isActive {
+                setLocalCursorHidden(true)
+            } else {
+                setLocalCursorHidden(false)
+            }
         }
-        onRelativeModeChanged?(enabled)
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        if !relativeMouseMode {
+        if !relativeMouseMode && !localCursorHidden {
             currentRemoteCursor.set()
         }
     }
@@ -683,12 +795,39 @@ final class MetalStreamNSView: NSView {
         onMouseInteraction?()
         window?.makeFirstResponder(self)
         reconcileModifiers(with: event.modifierFlags)
+        isLeftMouseDown = true
+        leftMouseDownStartedInAbsoluteMode = !relativeMouseMode
+        cancelDeferredRelativeLock()
         if !remoteCursorVisible && !relativeMouseMode {
-            setRelativeMouseMode(true)
+            if autoRelativeMouseEnabled {
+                setRelativeMouseMode(true)
+            } else {
+                setLocalCursorHidden(true)
+            }
         }
         core?.sendMouseButton(1, pressed: true)
     }
-    override func mouseUp(with event: NSEvent) { core?.sendMouseButton(1, pressed: false) }
+
+    override func mouseUp(with event: NSEvent) {
+        let wasDragInAbsoluteMode = isLeftMouseDown && leftMouseDownStartedInAbsoluteMode && !relativeMouseMode
+        isLeftMouseDown = false
+        leftMouseDownStartedInAbsoluteMode = false
+        core?.sendMouseButton(1, pressed: false)
+
+        if wasDragInAbsoluteMode && !remoteCursorVisible && autoRelativeMouseEnabled && NSApp.isActive {
+            cancelDeferredRelativeLock()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.deferredRelativeLockWorkItem = nil
+                if !self.remoteCursorVisible && !self.relativeMouseMode && !self.isLeftMouseDown &&
+                   self.autoRelativeMouseEnabled && NSApp.isActive && self.window?.isKeyWindow == true {
+                    self.setRelativeMouseMode(true)
+                }
+            }
+            deferredRelativeLockWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120), execute: item)
+        }
+    }
     override func rightMouseDown(with event: NSEvent) {
         onMouseInteraction?()
         reconcileModifiers(with: event.modifierFlags)

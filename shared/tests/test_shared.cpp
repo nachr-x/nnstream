@@ -324,6 +324,13 @@ void TestMtuAutoSizingAndCustomShardPayload() {
     NN_CHECK(res.frame.data == payload);
 }
 
+void TestProtocolWireStructSizes() {
+    static_assert(sizeof(nn::proto::CursorShapeHeader) == 12, "CursorShapeHeader size must remain 12 bytes");
+    static_assert(sizeof(nn::proto::CursorPositionSync) == 8, "CursorPositionSync size must be 8 bytes");
+    NN_CHECK(sizeof(nn::proto::CursorShapeHeader) == 12);
+    NN_CHECK(sizeof(nn::proto::CursorPositionSync) == 8);
+}
+
 } // namespace
 
 int main() {
@@ -334,6 +341,7 @@ int main() {
     TestPacingWindowSmoothing();
     TestRollingStats();
     TestMtuAutoSizingAndCustomShardPayload();
+    TestProtocolWireStructSizes();
     std::cout << "All nnStream shared tests passed!\n";
     return 0;
 }

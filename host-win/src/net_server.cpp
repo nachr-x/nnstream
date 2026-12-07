@@ -156,12 +156,13 @@ bool NetServer::SendControlMessage(nn::proto::ControlMsgType type, const void* p
             pending_clipboard_.assign(static_cast<const char*>(payload), payload_len);
             has_pending_clipboard_ = true;
         } else {
-            if (type == nn::proto::ControlMsgType::CursorShapeUpdate) {
+            if (type == nn::proto::ControlMsgType::CursorShapeUpdate ||
+                type == nn::proto::ControlMsgType::CursorPositionSync) {
                 priority_send_queue_.erase(
                     std::remove_if(priority_send_queue_.begin(),
                                    priority_send_queue_.end(),
-                                   [](const QueuedControlMsg& msg) {
-                                       return msg.type == nn::proto::ControlMsgType::CursorShapeUpdate;
+                                   [type](const QueuedControlMsg& msg) {
+                                       return msg.type == type;
                                    }),
                     priority_send_queue_.end());
             }
@@ -268,6 +269,10 @@ bool NetServer::SendCursorShape(const nn::proto::CursorShapeHeader& hdr,
     return SendControlMessage(nn::proto::ControlMsgType::CursorShapeUpdate,
                               buf.data(),
                               static_cast<uint32_t>(buf.size()));
+}
+
+bool NetServer::SendCursorPosition(const nn::proto::CursorPositionSync& pos) {
+    return SendControlMessage(nn::proto::ControlMsgType::CursorPositionSync, &pos, sizeof(pos));
 }
 
 bool NetServer::SendGamepadRumble(const nn::proto::GamepadRumble& rumble) {

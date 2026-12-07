@@ -1,6 +1,8 @@
 #include "dxgi_capture.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
@@ -293,6 +295,29 @@ void ApplyWhiteOutlineToXorPixels(std::vector<uint8_t>& bgra,
     }
 }
 
+void FillNormalizedCursorPosition(const RECT& desktop_rect, CursorUpdate& out_cursor) {
+    POINT pt{};
+    if (!GetCursorPos(&pt)) {
+        return;
+    }
+    const int32_t dw = desktop_rect.right - desktop_rect.left;
+    const int32_t dh = desktop_rect.bottom - desktop_rect.top;
+    if (dw <= 1 || dh <= 1) {
+        return;
+    }
+    const double nx = std::clamp(
+        static_cast<double>(pt.x - desktop_rect.left) / static_cast<double>(dw - 1),
+        0.0,
+        1.0);
+    const double ny = std::clamp(
+        static_cast<double>(pt.y - desktop_rect.top) / static_cast<double>(dh - 1),
+        0.0,
+        1.0);
+    out_cursor.has_position = true;
+    out_cursor.norm_x = static_cast<uint16_t>(std::lround(nx * 65535.0));
+    out_cursor.norm_y = static_cast<uint16_t>(std::lround(ny * 65535.0));
+}
+
 } // namespace
 
 void DxgiCapture::ExtractCursor(const DXGI_OUTDUPL_FRAME_INFO& info, CursorUpdate& out_cursor) {
@@ -307,10 +332,14 @@ void DxgiCapture::ExtractCursor(const DXGI_OUTDUPL_FRAME_INFO& info, CursorUpdat
         if (GetCursorInfo(&ci)) {
             const bool os_visible = (ci.flags & CURSOR_SHOWING) != 0;
             if (!cursor_state_synced_ || os_visible != last_cursor_visible_) {
+                const bool became_visible = cursor_state_synced_ && !last_cursor_visible_ && os_visible;
                 cursor_state_synced_ = true;
                 last_cursor_visible_ = os_visible;
                 out_cursor.changed = true;
                 out_cursor.visible = os_visible;
+                if (became_visible) {
+                    FillNormalizedCursorPosition(desktop_rect_, out_cursor);
+                }
                 std::cout << "[Cursor] Win32 GetCursorInfo sync: visible=" << (os_visible ? 1 : 0)
                           << " flags=0x" << std::hex << ci.flags << std::dec << "\n";
             }
@@ -341,9 +370,13 @@ void DxgiCapture::ExtractCursor(const DXGI_OUTDUPL_FRAME_INFO& info, CursorUpdat
             }
         }
         if (visible != last_cursor_visible_) {
+            const bool became_visible = !last_cursor_visible_ && visible;
             last_cursor_visible_ = visible;
             out_cursor.changed = true;
             out_cursor.visible = visible;
+            if (became_visible) {
+                FillNormalizedCursorPosition(desktop_rect_, out_cursor);
+            }
             std::cout << "[Cursor] DXGI visibility changed: visible=" << (visible ? 1 : 0) << "\n";
         }
     }
