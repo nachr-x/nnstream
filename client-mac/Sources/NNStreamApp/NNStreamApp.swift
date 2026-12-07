@@ -1076,21 +1076,17 @@ struct ContentView: View {
     }
 
     private var minimalHudPill: some View {
-        HStack(spacing: 8) {
-            Text(String(format: "%.0f FPS", session.stats.fps))
-            Text("·")
-                .foregroundStyle(.white.opacity(0.55))
-            Text(session.formattedTotalLatency)
-            Text("·")
-                .foregroundStyle(.white.opacity(0.55))
-            Text(String(format: "%.0f Mbps", session.stats.bitrateMbps))
-            if session.relativeMouseActive {
-                Text("·")
-                    .foregroundStyle(.white.opacity(0.55))
-                Image(systemName: "computermouse.fill")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.green)
-            }
+        ZStack {
+            // Reserve full-width pill sizing so digit changes do not resize the capsule.
+            hudMetricsRow(fpsText: "120 FPS", latencyText: "12.4 ms", bitrateText: "200 Mbps")
+                .hidden()
+                .accessibilityHidden(true)
+
+            hudMetricsRow(
+                fpsText: String(format: "%.0f FPS", session.stats.fps),
+                latencyText: session.formattedTotalLatency,
+                bitrateText: String(format: "%.0f Mbps", session.stats.bitrateMbps)
+            )
         }
         .font(.system(size: 11, weight: .medium, design: .monospaced))
         .foregroundStyle(.white.opacity(0.96))
@@ -1114,6 +1110,25 @@ struct ContentView: View {
         )
         .shadow(color: .black.opacity(0.28), radius: 8, x: 0, y: 3)
         .environment(\.colorScheme, .dark)
+    }
+
+    private func hudMetricsRow(fpsText: String, latencyText: String, bitrateText: String) -> some View {
+        HStack(spacing: 8) {
+            Text(fpsText)
+            Text("·")
+                .foregroundStyle(.white.opacity(0.55))
+            Text(latencyText)
+            Text("·")
+                .foregroundStyle(.white.opacity(0.55))
+            Text(bitrateText)
+            if session.relativeMouseActive {
+                Text("·")
+                    .foregroundStyle(.white.opacity(0.55))
+                Image(systemName: "computermouse.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.green)
+            }
+        }
     }
 
     private var setupPanel: some View {
