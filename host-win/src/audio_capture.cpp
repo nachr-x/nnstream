@@ -59,6 +59,8 @@ void AudioCapture::CaptureLoop() {
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
 
     uint32_t seq = 1;
+    bool logged_no_endpoint = false;
+    HRESULT last_init_fail_hr = S_OK;
     std::vector<int16_t> accum_pcm;
     accum_pcm.reserve(kChunkFrames * kTargetChannels * 4);
     std::vector<uint8_t> udp_pkt(sizeof(nn::proto::UdpHeader) + sizeof(nn::proto::AudioPacketHeader) +
@@ -76,10 +78,15 @@ void AudioCapture::CaptureLoop() {
 
         Microsoft::WRL::ComPtr<IMMDevice> device;
         if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device))) {
-            std::cerr << "[Audio] No default render audio endpoint found, retrying...\n";
+            if (!logged_no_endpoint) {
+                std::cerr << "[Audio] No default render audio endpoint found; waiting for audio device...\n";
+                logged_no_endpoint = true;
+            }
+            last_init_fail_hr = S_OK;
             Sleep(1000);
             continue;
         }
+        logged_no_endpoint = false;
 
         Microsoft::WRL::ComPtr<IAudioClient> audio_client;
         if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &audio_client))) {
@@ -108,11 +115,15 @@ void AudioCapture::CaptureLoop() {
             AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, buf_duration, 0, mix_fmt, nullptr);
         CoTaskMemFree(mix_fmt);
         if (FAILED(hr)) {
-            std::cerr << "[Audio] IAudioClient::Initialize(LOOPBACK) failed hr=0x" << std::hex << hr << std::dec
-                      << "\n";
+            if (hr != last_init_fail_hr) {
+                std::cerr << "[Audio] IAudioClient::Initialize(LOOPBACK) failed hr=0x" << std::hex << hr << std::dec
+                          << "\n";
+                last_init_fail_hr = hr;
+            }
             Sleep(1000);
             continue;
         }
+        last_init_fail_hr = S_OK;
 
         Microsoft::WRL::ComPtr<IAudioCaptureClient> capture_client;
         if (FAILED(audio_client->GetService(IID_PPV_ARGS(&capture_client)))) {
