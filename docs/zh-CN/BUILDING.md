@@ -22,10 +22,10 @@ clang++ -std=c++20 -O2 -Ishared/include \
 
 ```bash
 # 编译 Release 并生成 dist/nnStream.app
-./scripts/build-mac-app.sh release --version 0.2.3
+./scripts/build-mac-app.sh release --version 0.2.4
 
-# 打包为标准拖拽镜像 dist/nnStream-0.2.3-arm64.dmg
-./packaging/macos/build-mac-dmg.sh --version 0.2.3
+# 打包为标准拖拽镜像 dist/nnStream-0.2.4-arm64.dmg
+./packaging/macos/build-mac-dmg.sh --version 0.2.4
 ```
 
 - 默认使用 ad-hoc 签名（`-`）；如需使用 Apple Developer ID 签名，设置环境变量 `CODESIGN_IDENTITY="Developer ID Application: ..."`。
@@ -57,9 +57,9 @@ cmake --build host-win\build
 
 ### 3.3 打包 Windows 一键安装器
 ```powershell
-.\packaging\windows\build-win-installer.ps1 -AppVersion 0.2.3
+.\packaging\windows\build-win-installer.ps1 -AppVersion 0.2.4
 ```
-产物位于 `dist\nnStream-Host-Setup-0.2.3-x64.exe`。
+产物位于 `dist\nnStream-Host-Setup-0.2.4-x64.exe`。
 
 ### 3.4 手动注册/管理 Windows 服务（免安装器调试）
 ```powershell
@@ -77,9 +77,9 @@ nnstream-host.exe --set-autostart 0      # 关闭开机自启（1 为开启）
 ./scripts/build-icons.sh
 
 # 一键构建双端安装包并生成 dist/SHA256SUMS.txt（Windows 端通过 SSH 别名 WIN_HOST 远程构建）
-./scripts/build-release.sh --version 0.2.3
+./scripts/build-release.sh --version 0.2.4
 
 # 仅构建单端
-./scripts/build-release.sh --version 0.2.3 --mac-only
-./scripts/build-release.sh --version 0.2.3 --win-only --win-host win
+./scripts/build-release.sh --version 0.2.4 --mac-only
+./scripts/build-release.sh --version 0.2.4 --win-only --win-host win
 ```

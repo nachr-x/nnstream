@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(nnstream_host LANGUAGES CXX)
 
-set(NN_APP_VERSION "0.2.3" CACHE STRING "nnStream host version string")
+set(NN_APP_VERSION "0.2.4" CACHE STRING "nnStream host version string")
 if(NN_APP_VERSION MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)")
     set(NN_APP_VERSION_MAJOR "${CMAKE_MATCH_1}")
     set(NN_APP_VERSION_MINOR "${CMAKE_MATCH_2}")

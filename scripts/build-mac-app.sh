@@ -3,7 +3,7 @@ set -euo pipefail
 
 CONFIG="debug"
 SKIP_BUILD=0
-APP_VERSION="${APP_VERSION:-0.2.3}"
+APP_VERSION="${APP_VERSION:-0.2.4}"
 APP_BUILD="${APP_BUILD:-1}"
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 
@@ -30,7 +30,7 @@ while [ $# -gt 0 ]; do
 Usage: scripts/build-mac-app.sh [debug|release] [--skip-build] [--version <ver>] [--build-number <num>]
 
 Environment variables:
-  APP_VERSION         CFBundleShortVersionString (default: 0.2.3)
+  APP_VERSION         CFBundleShortVersionString (default: 0.2.4)
   APP_BUILD           CFBundleVersion (default: 1)
   CODESIGN_IDENTITY   Signing identity passed to codesign (default: - for ad-hoc)
 USAGE

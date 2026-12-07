@@ -4,6 +4,24 @@
 
 All notable changes to `nnStream` are documented in this file.
 
+## [0.2.4] - 2026-12-07
+
+### Added & Improved
+- **Input & Mouse-Lock Refinements**:
+  - Added a per-device **Auto FPS Mouse Lock** toggle in the macOS device setup panel for finer control between desktop work and 3D/FPS games.
+  - Added backward-compatible cursor position synchronization when exiting relative mouse-lock mode, warping the macOS cursor directly to Windows' actual cursor position instead of jumping back.
+  - Decoupled local cursor hiding from relative mouse lock so left-button drags that hide the Windows cursor maintain accurate 1:1 tracking without cursor drift.
+- **macOS HUD & Stats Overlay Polish**:
+  - Upgraded the top-left performance pill and expanded stats overlay to native macOS dark frosted glass (`.hudWindow`) for crisp legibility over bright white and HDR content.
+  - Stabilized the performance pill width with centered metrics so transitions between single-digit idle bitrates and multi-digit active bitrates no longer cause horizontal jitter.
+- **Updated App Icons & Cleaner Menu Bar**:
+  - Refreshed application icons on both macOS and Windows.
+  - Removed the unused **Format** and **View** top-level menus from the macOS menu bar.
+
+### Fixed
+- **Automatic WOL MAC Refresh**: Refreshes a saved device's MAC address from the ARP table on connect so Wake-on-LAN stays accurate after NIC or router changes.
+- **Windows Headless Audio Log Deduplication**: Deduplicated repeated missing audio endpoint errors on the Windows host to prevent `host.log` spam when no audio render device is present.
+
 ## [0.2.3] - 2026-11-30
 
 ### Added & Improved

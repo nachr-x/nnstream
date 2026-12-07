@@ -6,7 +6,7 @@ This document outlines what `nnStream` already supports today, what is planned n
 
 ---
 
-## ✅ Implemented (v0.2.0 – v0.2.3)
+## ✅ Implemented (v0.2.0 – v0.2.4)
 
 - **High-Res & HDR / SDR**: Up to 5K, 30–144 Hz, 20–300 Mbps, with one-click switching between 10-bit HDR and standard SDR mode
 - **All-Vendor Hardware Encoding**: AMD (AMF), Intel (Arc / iGPU QSV), and NVIDIA (NVENC)
