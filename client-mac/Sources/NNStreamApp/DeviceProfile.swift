@@ -19,6 +19,7 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
     var brightnessScale: Double
     var useVirtualDisplay: Bool
     var keepVirtualDisplayOnDisconnect: Bool
+    var muteHostAudio: Bool
     var gamepadEnabled: Bool
     var swapCommandToCtrl: Bool
     var autoRelativeMouseEnabled: Bool
@@ -39,6 +40,7 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
         brightnessScale: Double = 1.0,
         useVirtualDisplay: Bool = true,
         keepVirtualDisplayOnDisconnect: Bool = false,
+        muteHostAudio: Bool = true,
         gamepadEnabled: Bool = true,
         swapCommandToCtrl: Bool = false,
         autoRelativeMouseEnabled: Bool = true
@@ -58,6 +60,7 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
         self.brightnessScale = brightnessScale
         self.useVirtualDisplay = useVirtualDisplay
         self.keepVirtualDisplayOnDisconnect = keepVirtualDisplayOnDisconnect
+        self.muteHostAudio = muteHostAudio
         self.gamepadEnabled = gamepadEnabled
         self.swapCommandToCtrl = swapCommandToCtrl
         self.autoRelativeMouseEnabled = autoRelativeMouseEnabled
@@ -81,6 +84,7 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
         brightnessScale = try container.decodeIfPresent(Double.self, forKey: .brightnessScale) ?? 1.0
         useVirtualDisplay = try container.decodeIfPresent(Bool.self, forKey: .useVirtualDisplay) ?? true
         keepVirtualDisplayOnDisconnect = try container.decodeIfPresent(Bool.self, forKey: .keepVirtualDisplayOnDisconnect) ?? false
+        muteHostAudio = try container.decodeIfPresent(Bool.self, forKey: .muteHostAudio) ?? true
         gamepadEnabled = try container.decodeIfPresent(Bool.self, forKey: .gamepadEnabled) ?? true
         swapCommandToCtrl = try container.decodeIfPresent(Bool.self, forKey: .swapCommandToCtrl) ?? false
         autoRelativeMouseEnabled = try container.decodeIfPresent(Bool.self, forKey: .autoRelativeMouseEnabled) ?? true

@@ -16,6 +16,7 @@ inline constexpr wchar_t kControlPipeName[] = L"\\\\.\\pipe\\nnStreamService";
 inline constexpr wchar_t kStatusMapName[] = L"Global\\nnStreamHostStatus";
 inline constexpr wchar_t kWorkerStopEventName[] = L"Global\\nnStreamWorkerStop";
 inline constexpr wchar_t kWorkerRestoreDisplayEventName[] = L"Global\\nnStreamRestoreDisplay";
+inline constexpr wchar_t kWorkerRestoreAudioEventName[] = L"Global\\nnStreamRestoreAudio";
 inline constexpr wchar_t kTrayMutexName[] = L"Local\\nnStreamTrayMutex";
 
 inline constexpr uint32_t kStatusMagic = 0x53534E4Eu; // 'NNSS'
@@ -38,7 +39,8 @@ struct HostStatusSnapshot {
     uint8_t has_vigem;
     uint8_t hdr_active;
     uint8_t vdd_warm_standby;
-    uint8_t reserved[2];
+    uint8_t has_virtual_audio;
+    uint8_t audio_routed;
     char client_ip[64];
     char local_ip[64];
 };

@@ -44,13 +44,14 @@ RestartApplications=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Types]
-Name: "full"; Description: "Full installation (Host + Virtual Display + Xbox Gamepad Driver)"
+Name: "full"; Description: "Full installation (Host + Virtual Display + Virtual Audio + Xbox Gamepad Driver)"
 Name: "compact"; Description: "Host service only (no virtual drivers)"
 Name: "custom"; Description: "Custom installation"; Flags: iscustom
 
 [Components]
 Name: "core"; Description: "nnStream Host Service & System Tray (AMD AMF / Intel QSV / NVIDIA NVENC)"; Types: full compact custom; Flags: fixed
 Name: "zakovdd"; Description: "ZakoVDD Virtual Display Driver (4K/5K 120Hz HDR, no Test Signing Mode)"; Types: full
+Name: "steamaudio"; Description: "Enable Local Steam Virtual Audio Driver (host mute & headless fallback, requires Steam)"; Types: full
 Name: "vigembus"; Description: "ViGEmBus Virtual Xbox 360 Controller Driver (WHQL signed)"; Types: full
 
 [Tasks]
@@ -82,6 +83,7 @@ Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\manage-drivers.ps1"" -Action ConfigureFirewall -InstallDir ""{app}"""; StatusMsg: "Configuring Windows Firewall (TCP 48990 / UDP 48991)..."; Flags: runhidden waituntilterminated; Components: core
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\manage-drivers.ps1"" -Action InstallZakoVDD -InstallDir ""{app}"""; StatusMsg: "Installing ZakoVDD Virtual Display Driver..."; Flags: runhidden waituntilterminated; Components: zakovdd
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\manage-drivers.ps1"" -Action InstallViGEmBus -InstallDir ""{app}"""; StatusMsg: "Installing ViGEmBus Virtual Gamepad Driver..."; Flags: runhidden waituntilterminated; Components: vigembus
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\manage-drivers.ps1"" -Action EnableLocalSteamAudio -InstallDir ""{app}"""; StatusMsg: "Enabling local Steam virtual audio driver (if Steam is installed)..."; Flags: runhidden waituntilterminated; Components: steamaudio
 Filename: "{app}\nnstream-host.exe"; Parameters: "--install-service"; StatusMsg: "Installing and starting nnStream Windows Service..."; Flags: runhidden waituntilterminated; Tasks: autostart
 Filename: "{app}\nnstream-host.exe"; Parameters: "--install-service-manual"; StatusMsg: "Installing and starting nnStream Windows Service (manual startup)..."; Flags: runhidden waituntilterminated; Tasks: not autostart
 Filename: "{app}\nnstream-host.exe"; Parameters: "--tray"; Description: "Launch nnStream tray icon"; Flags: nowait postinstall skipifsilent runasoriginaluser

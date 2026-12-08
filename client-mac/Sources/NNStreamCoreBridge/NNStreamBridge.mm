@@ -233,6 +233,7 @@ nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
     if (c.keepVirtualDisplayOnDisconnect) cfg.flags |= nn::proto::kConfigKeepVirtualDisplayOnDisconnect;
     if (c.localCursorEnabled) cfg.flags |= nn::proto::kConfigLocalCursorEnabled;
     if (c.audioEnabled) cfg.flags |= nn::proto::kConfigAudioEnabled;
+    if (c.muteHostAudio) cfg.flags |= nn::proto::kConfigMuteHostAudio;
     if (c.gamepadEnabled) cfg.flags |= nn::proto::kConfigGamepadEnabled;
     if (c.clipboardSyncEnabled) cfg.flags |= nn::proto::kConfigClipboardSyncEnabled;
     return cfg;
@@ -527,6 +528,7 @@ static NSString *LocText(NSString *zh, NSString *en) {
     _serverCapabilities.hasVirtualDisplayDriver = srvHello.has_virtual_display_driver != 0;
     _serverCapabilities.hasVigemDriver = srvHello.has_vigem_driver != 0;
     _serverCapabilities.supportsClipboardText = (srvHello.capabilities & nn::proto::kCapClipboardText) != 0;
+    _serverCapabilities.hasVirtualAudioDriver = (srvHello.capabilities & nn::proto::kCapVirtualAudio) != 0;
 
     _depacketizer.Reset();
     {

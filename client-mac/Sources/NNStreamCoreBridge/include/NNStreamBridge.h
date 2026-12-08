@@ -14,6 +14,7 @@ typedef struct {
     bool keepVirtualDisplayOnDisconnect;
     bool localCursorEnabled;
     bool audioEnabled;
+    bool muteHostAudio;
     bool gamepadEnabled;
     bool clipboardSyncEnabled;
 } NNStreamConfigC;
@@ -35,6 +36,7 @@ typedef struct {
     bool hasVirtualDisplayDriver;
     bool hasVigemDriver;
     bool supportsClipboardText;
+    bool hasVirtualAudioDriver;
 } NNServerCapabilitiesC;
 
 typedef NS_ENUM(NSInteger, NNHostProbeStatus) {

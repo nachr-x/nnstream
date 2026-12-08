@@ -19,6 +19,7 @@ enum CapabilityFlags : uint32_t {
     kCapNone = 0,
     kCapClipboardText = 1u << 0,
     kCapPowerControl = 1u << 1,
+    kCapVirtualAudio = 1u << 2,
 };
 
 enum class CodecType : uint8_t {
@@ -79,6 +80,7 @@ enum StreamConfigFlags : uint32_t {
     kConfigGamepadEnabled = 1u << 5,
     kConfigKeepVirtualDisplayOnDisconnect = 1u << 6, // Keep virtual display warm for 5 min after disconnect
     kConfigClipboardSyncEnabled = 1u << 7,
+    kConfigMuteHostAudio = 1u << 8,                  // Route host default audio to virtual sink during stream
 };
 
 enum ControlHeaderFlags : uint16_t {

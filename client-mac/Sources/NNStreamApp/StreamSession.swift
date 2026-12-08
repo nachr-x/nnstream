@@ -172,6 +172,9 @@ final class StreamSession: ObservableObject {
     @Published var keepVirtualDisplayOnDisconnect: Bool = false {
         didSet { syncCurrentDeviceFromSession() }
     }
+    @Published var muteHostAudio: Bool = true {
+        didSet { syncCurrentDeviceFromSession() }
+    }
     @Published var gamepadEnabled: Bool = true {
         didSet { syncCurrentDeviceFromSession() }
     }
@@ -199,6 +202,7 @@ final class StreamSession: ObservableObject {
     @Published var isConnecting: Bool = false
     @Published var isFullScreen: Bool = false
     @Published var hostSupportsClipboardText: Bool = false
+    @Published var hostHasVirtualAudio: Bool = false
     @Published var wakePhasesByDevice: [UUID: WakePhase] = [:]
     @Published var devicePresenceByDevice: [UUID: DevicePresence] = [:]
     @Published var pendingPowerActionByDevice: [UUID: NNPowerAction] = [:]
@@ -325,6 +329,7 @@ final class StreamSession: ObservableObject {
         brightnessScale = device.brightnessScale
         useVirtualDisplay = device.useVirtualDisplay
         keepVirtualDisplayOnDisconnect = device.keepVirtualDisplayOnDisconnect
+        muteHostAudio = device.muteHostAudio
         gamepadEnabled = device.gamepadEnabled
         swapCommandToCtrl = device.swapCommandToCtrl
         autoRelativeMouseEnabled = device.autoRelativeMouseEnabled
@@ -351,6 +356,7 @@ final class StreamSession: ObservableObject {
             brightnessScale: brightnessScale,
             useVirtualDisplay: useVirtualDisplay,
             keepVirtualDisplayOnDisconnect: keepVirtualDisplayOnDisconnect,
+            muteHostAudio: muteHostAudio,
             gamepadEnabled: gamepadEnabled,
             swapCommandToCtrl: swapCommandToCtrl,
             autoRelativeMouseEnabled: autoRelativeMouseEnabled
@@ -903,6 +909,7 @@ final class StreamSession: ObservableObject {
             keepVirtualDisplayOnDisconnect: keepVirtualDisplayOnDisconnect,
             localCursorEnabled: true,
             audioEnabled: true,
+            muteHostAudio: muteHostAudio,
             gamepadEnabled: gamepadEnabled,
             clipboardSyncEnabled: clipboardSyncEnabled
         )
@@ -1058,6 +1065,7 @@ final class StreamSession: ObservableObject {
                     configC.useVirtualDisplay && configC.keepVirtualDisplayOnDisconnect
                 self.isConnected = true
                 self.hostSupportsClipboardText = self.core.serverCapabilities.supportsClipboardText
+                self.hostHasVirtualAudio = self.core.serverCapabilities.hasVirtualAudioDriver
                 if self.hostSupportsClipboardText {
                     self.clipboardSync.start(core: self.core, enabled: self.clipboardSyncEnabled)
                 }
@@ -1097,7 +1105,7 @@ final class StreamSession: ObservableObject {
                         }
                     }
                 }
-                ClientLogger.shared.info("Connected to host GPU='\(self.serverGpuName)' (\(reqW)x\(reqH)@\(reqFps)Hz \(reqBitrate)Mbps clipboardSupported=\(self.hostSupportsClipboardText) clipboardSync=\(self.clipboardSyncEnabled))")
+                ClientLogger.shared.info("Connected to host GPU='\(self.serverGpuName)' (\(reqW)x\(reqH)@\(reqFps)Hz \(reqBitrate)Mbps clipboardSupported=\(self.hostSupportsClipboardText) clipboardSync=\(self.clipboardSyncEnabled) virtualAudio=\(self.hostHasVirtualAudio) muteHost=\(self.muteHostAudio))")
                 self.statusMessage = self.l10n.statusConnected(
                     gpu: self.serverGpuName,
                     width: reqW,
@@ -1131,6 +1139,13 @@ final class StreamSession: ObservableObject {
     func setClipboardSyncEnabledLive(_ enabled: Bool) {
         clipboardSyncEnabled = enabled
         clipboardSync.setEnabled(enabled && hostSupportsClipboardText)
+        if isConnected {
+            core.updateConfig(buildConfigC())
+        }
+    }
+
+    func setMuteHostAudioLive(_ enabled: Bool) {
+        muteHostAudio = enabled
         if isConnected {
             core.updateConfig(buildConfigC())
         }
@@ -1191,6 +1206,7 @@ final class StreamSession: ObservableObject {
         gamepadManager.detach()
         clipboardSync.stop()
         hostSupportsClipboardText = false
+        hostHasVirtualAudio = false
         decoder?.invalidate()
         decoder = nil
         isConnected = false

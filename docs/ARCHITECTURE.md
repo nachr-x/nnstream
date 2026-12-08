@@ -42,7 +42,8 @@ Compiled identically by MSVC (Windows) and Objective-C++ (macOS) for exact wire 
   - Uses WHQL-signed ZakoVDD / MTT VDD with Windows CCD API (`QueryDisplayConfig` / `SetDisplayConfig`) for exclusive virtual primary mode, 5-minute warm standby, and external topology switch recovery.
 - **Capture, Audio & Input**:
   - `DxgiCapture`: zero-copy desktop duplication with hardware cursor separation and high-contrast outline preservation for XOR/I-beam cursors.
-  - `AudioCapture`: WASAPI Loopback lossless 48 kHz PCM16 capture.
+  - `AudioRouter`: routes playback to a virtual audio device (`Steam Streaming Speakers` / `VB-CABLE`) for host muting and soundless hosts, restoring defaults on disconnect or restart via `audio_restore.state`.
+  - `AudioCapture`: WASAPI Loopback lossless 48 kHz PCM16 capture with hot-switch tracking and 5.1 / 7.1-to-stereo downmix.
   - `InputInjector`: `SendInput` keyboard/mouse + ViGEmBus virtual Xbox 360 controller with rumble feedback.
 
 ### 2.3 `client-mac/` (Native macOS Swift + Obj-C++ + Metal)

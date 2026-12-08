@@ -43,7 +43,8 @@ Windows（MSVC）与 macOS（Objective-C++）编译同一份源码，保证二�
   - 断开后维持 5 分钟暖机，规避 Windows 11 任务栏自动隐藏竞态并缩短重连耗时；外部切屏后具备虚拟屏激活兜底与 DXGI 桌面切换恢复。
 - **采集、音频与输入**：
   - `DxgiCapture`：显存零拷贝采集，分离硬件光标并支持 `MASKED_COLOR` / `MONOCHROME` XOR 光标高对比度轮廓保留。
-  - `AudioCapture`：WASAPI Loopback 无损 48kHz PCM16 音频采集。
+  - `AudioRouter`：自动切换虚拟声卡（`Steam Streaming Speakers` / `VB-CABLE`）实现被控端静音与无物理声卡出声，并通过 `audio_restore.state` 在断开或重启时自动恢复默认声卡。
+  - `AudioCapture`：WASAPI Loopback 无损 48kHz PCM16 采集，支持端点热切与 5.1 / 7.1 立体声下混。
   - `InputInjector`：`SendInput` 键鼠注入 + ViGEmBus 虚拟 Xbox 360 手柄与力反馈震动回传。
 
 ### 2.3 `client-mac/`（macOS 原生 Swift + Obj-C++ + Metal 客户端）

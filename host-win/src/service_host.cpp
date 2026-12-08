@@ -23,6 +23,7 @@ SERVICE_STATUS g_service_status{};
 HANDLE g_stop_event = nullptr;
 HANDLE g_wake_event = nullptr;
 HANDLE g_worker_restore_event = nullptr;
+HANDLE g_worker_restore_audio_event = nullptr;
 std::atomic<bool> g_restart_worker_requested{false};
 std::atomic<bool> g_launch_tray_requested{false};
 std::atomic<bool> g_service_stopping{false};
@@ -316,6 +317,10 @@ void ControlPipeThread() {
                     SvcLog("Manual display topology restore requested via tray");
                     if (g_worker_restore_event) SetEvent(g_worker_restore_event);
                     reply = "OK";
+                } else if (cmd == "RESTORE_AUDIO") {
+                    SvcLog("Manual default audio restore requested via tray");
+                    if (g_worker_restore_audio_event) SetEvent(g_worker_restore_audio_event);
+                    reply = "OK";
                 } else if (cmd == "STOP_SERVICE") {
                     SvcLog("Service stop requested via tray");
                     reply = "OK";
@@ -399,6 +404,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
     const bool has_sa = CreateSecurityAttributesFromSddl(L"D:(A;;GA;;;SY)(A;;GA;;;BA)", sa);
     HANDLE worker_stop_evt = CreateEventW(has_sa ? &sa : nullptr, TRUE, FALSE, kWorkerStopEventName);
     g_worker_restore_event = CreateEventW(has_sa ? &sa : nullptr, FALSE, FALSE, kWorkerRestoreDisplayEventName);
+    g_worker_restore_audio_event = CreateEventW(has_sa ? &sa : nullptr, FALSE, FALSE, kWorkerRestoreAudioEventName);
     if (has_sa && sa.lpSecurityDescriptor) {
         LocalFree(sa.lpSecurityDescriptor);
     }
@@ -492,6 +498,10 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
     if (g_worker_restore_event) {
         CloseHandle(g_worker_restore_event);
         g_worker_restore_event = nullptr;
+    }
+    if (g_worker_restore_audio_event) {
+        CloseHandle(g_worker_restore_audio_event);
+        g_worker_restore_audio_event = nullptr;
     }
     if (pipe_thread.joinable()) {
         pipe_thread.join();

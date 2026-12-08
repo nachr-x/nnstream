@@ -1,4 +1,5 @@
 #include "tray_app.hpp"
+#include "audio_router.hpp"
 #include "host_ipc.hpp"
 #include "nnstream_version.h"
 #include "service_host.hpp"
@@ -32,6 +33,8 @@ constexpr UINT kCmdOpenLog = 1004;
 constexpr UINT kCmdStopAndExit = 1005;
 constexpr UINT kCmdExitTrayOnly = 1006;
 constexpr UINT kCmdRestoreDisplay = 1007;
+constexpr UINT kCmdRestoreAudio = 1008;
+constexpr UINT kCmdEnableSteamAudio = 1009;
 constexpr UINT kCmdLangAuto = 1010;
 constexpr UINT kCmdLangEnglish = 1011;
 constexpr UINT kCmdLangChinese = 1012;
@@ -133,6 +136,25 @@ bool RunElevatedSelf(const wchar_t* args) {
     }
     if (sei.hProcess) {
         WaitForSingleObject(sei.hProcess, 8000);
+        CloseHandle(sei.hProcess);
+    }
+    return true;
+}
+
+bool RunElevatedPowerShellScript(const std::wstring& script_path, const std::wstring& extra_args) {
+    std::wstring params = L"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + script_path + L"\" " + extra_args;
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = L"runas";
+    sei.lpFile = L"powershell.exe";
+    sei.lpParameters = params.c_str();
+    sei.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&sei)) {
+        return false;
+    }
+    if (sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, 15000);
         CloseHandle(sei.hProcess);
     }
     return true;
@@ -588,10 +610,12 @@ private:
             wchar_t buf[128]{};
             std::swprintf(buf,
                           std::size(buf),
-                          zh ? L"端口 %u/%u · 虚拟屏 %ls · 手柄 %ls" : L"Ports %u/%u · VDD %ls · Gamepad %ls",
+                          zh ? L"端口 %u/%u · 虚拟屏 %ls · 声卡 %ls · 手柄 %ls"
+                             : L"Ports %u/%u · VDD %ls · Audio %ls · Gamepad %ls",
                           snap_.control_port,
                           snap_.media_port,
                           snap_.has_vdd ? L"✓" : L"×",
+                          snap_.has_virtual_audio ? L"✓" : L"×",
                           snap_.has_vigem ? L"✓" : L"×");
             sub_line = buf;
         } else {
@@ -622,6 +646,20 @@ private:
                         MF_STRING,
                         kCmdRestoreDisplay,
                         zh ? L"恢复原显示器" : L"Restore Original Display");
+        }
+
+        if ((has_worker_snap_ && snap_.audio_routed) || AudioRouter::HasPersistedRestoreState()) {
+            AppendMenuW(menu,
+                        MF_STRING,
+                        kCmdRestoreAudio,
+                        zh ? L"恢复默认音频设备" : L"Restore Default Audio Device");
+        }
+
+        if (has_worker_snap_ && !snap_.has_virtual_audio && !AudioRouter::FindLocalSteamAudioInf().empty()) {
+            AppendMenuW(menu,
+                        MF_STRING,
+                        kCmdEnableSteamAudio,
+                        zh ? L"启用本机 Steam 虚拟声卡" : L"Enable Local Steam Virtual Audio");
         }
 
         AppendMenuW(menu, MF_STRING, kCmdOpenLog, zh ? L"打开运行日志" : L"Open Log File");
@@ -712,6 +750,30 @@ private:
                 SendServicePipeCommand("RESTORE_DISPLAY", reply, 2000);
                 Sleep(300);
                 RefreshState();
+                break;
+            }
+
+            case kCmdRestoreAudio: {
+                std::string reply;
+                if (!SendServicePipeCommand("RESTORE_AUDIO", reply, 2000) || reply != "OK") {
+                    AudioRouter fallback_router;
+                    fallback_router.RecoverFromCrashState();
+                }
+                Sleep(300);
+                RefreshState();
+                break;
+            }
+
+            case kCmdEnableSteamAudio: {
+                const std::wstring install_dir = GetExecutableDir();
+                const std::wstring script_path = install_dir + L"\\scripts\\manage-drivers.ps1";
+                const DWORD attrs = GetFileAttributesW(script_path.c_str());
+                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    const std::wstring args = L"-Action EnableLocalSteamAudio -InstallDir \"" + install_dir + L"\"";
+                    RunElevatedPowerShellScript(script_path, args);
+                    Sleep(600);
+                    RefreshState();
+                }
                 break;
             }
 

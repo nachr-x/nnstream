@@ -206,6 +206,13 @@ struct L10n {
         t("断开后保留虚拟显示器 5 分钟（快速重连）",
           "Keep virtual display for 5 min after disconnect")
     }
+    var toggleMuteHostAudio: String {
+        t("串流时静音被控端（通过虚拟声卡输出，断开自动恢复）",
+          "Mute host audio during stream (routes via virtual audio, restores on disconnect)")
+    }
+    var menuMuteHostAudio: String {
+        t("静音被控端音频", "Mute Host Audio")
+    }
     var toggleGamepad: String {
         t("启用手柄透传（自动适配 Xbox / PS5 手柄 + 震动回传）",
           "Enable gamepad passthrough (Xbox / PlayStation + rumble)")

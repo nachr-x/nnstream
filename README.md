@@ -42,6 +42,7 @@
   - **Bidirectional Clipboard**: Real-time plain-text clipboard sync between macOS and Windows.
 - **Built for Headless PCs & Everyday Use**:
   - **Exclusive Virtual Display**: Bundled WHQL-signed virtual display driver activates as the primary display on connect, migrates windows and the taskbar, and restores your physical monitor immediately on disconnect (or can be configured to keep the virtual display for 5 minutes for quick reconnects).
+  - **Virtual Audio Output**: Streams audio through a virtual audio device, muting host speakers while connected and restoring them on disconnect — works even without a physical sound card.
   - **Boot Service + Lock / UAC Support**: Runs as a Windows system service, working cleanly through the lock screen and UAC prompts.
 - **Zero Web Dashboard Hassle**:
   - Install and run on Windows with no web dashboard to configure; resolution, refresh rate, bitrate, HDR, and input settings are saved per device in the Mac client.

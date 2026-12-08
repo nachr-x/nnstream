@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("InstallZakoVDD", "UninstallZakoVDD", "InstallViGEmBus", "ConfigureFirewall", "RemoveFirewall")]
+    [ValidateSet("InstallZakoVDD", "UninstallZakoVDD", "InstallViGEmBus", "EnableLocalSteamAudio", "ConfigureFirewall", "RemoveFirewall")]
     [string]$Action,
 
     [Parameter(Mandatory = $false)]
@@ -495,6 +495,72 @@ function Invoke-InstallViGEmBus {
     }
 }
 
+function Invoke-EnableLocalSteamAudio {
+    # Never bundle Valve binaries; only register Steam's locally installed WHQL-signed
+    # SteamStreamingSpeakers.inf if Steam is already present on this machine.
+    try {
+        $existing = @(Get-PnpDevice -Class MEDIA -ErrorAction SilentlyContinue | Where-Object {
+            ($_.InstanceId -match 'STEAMSTREAMINGSPEAKERS') -or ($_.FriendlyName -match 'Steam Streaming Speakers')
+        })
+        if ($existing.Count -gt 0) {
+            Write-Log ("Steam Streaming Speakers already registered ({0}, Status={1}); skipping." -f $existing[0].InstanceId, $existing[0].Status)
+            return
+        }
+
+        $candidates = New-Object System.Collections.Generic.List[string]
+        $candidates.Add("C:\Program Files (x86)\Common Files\Steam\drivers\Windows10\x64\SteamStreamingSpeakers.inf")
+        $candidates.Add("C:\Program Files\Common Files\Steam\drivers\Windows10\x64\SteamStreamingSpeakers.inf")
+        if (${env:CommonProgramFiles(x86)}) {
+            $candidates.Add((Join-Path ${env:CommonProgramFiles(x86)} "Steam\drivers\Windows10\x64\SteamStreamingSpeakers.inf"))
+        }
+        $steamReg = Get-ItemProperty -Path "HKLM:\SOFTWARE\WOW6432Node\Valve\Steam" -ErrorAction SilentlyContinue
+        if ($steamReg -and $steamReg.InstallPath) {
+            $candidates.Add((Join-Path $steamReg.InstallPath "drivers\SteamStreamingSpeakers.inf"))
+        }
+
+        $infPath = $null
+        foreach ($cand in $candidates) {
+            if ($cand -and (Test-Path $cand)) {
+                $infPath = $cand
+                break
+            }
+        }
+        if (-not $infPath) {
+            Write-Log "Local Steam virtual audio INF not found (Steam not installed); skipping."
+            return
+        }
+
+        Write-Log "Found local Steam audio INF: $infPath"
+        $pnpOut = & pnputil.exe /add-driver "$infPath" /install 2>&1
+        Write-Log ("pnputil /add-driver exit={0}: {1}" -f $LASTEXITCODE, ($pnpOut -join " | "))
+
+        Start-Sleep -Milliseconds 400
+        $afterStage = @(Get-PnpDevice -Class MEDIA -ErrorAction SilentlyContinue | Where-Object {
+            ($_.InstanceId -match 'STEAMSTREAMINGSPEAKERS') -or ($_.FriendlyName -match 'Steam Streaming Speakers')
+        })
+        if ($afterStage.Count -eq 0) {
+            Ensure-RootDeviceHelperType
+            $reboot = $false
+            Write-Log "Creating ROOT\SteamStreamingSpeakers device node from local Steam INF..."
+            [NNStream.RootDeviceInstaller]::InstallRootDevice($infPath, "ROOT\SteamStreamingSpeakers", [ref]$reboot) | Out-Null
+            Write-Log ("Steam virtual audio InstallRootDevice succeeded (rebootRequired={0})" -f $reboot)
+        }
+
+        Start-Sleep -Milliseconds 600
+        $verified = @(Get-PnpDevice -Class MEDIA -ErrorAction SilentlyContinue | Where-Object {
+            ($_.InstanceId -match 'STEAMSTREAMINGSPEAKERS') -or ($_.FriendlyName -match 'Steam Streaming Speakers')
+        })
+        if ($verified.Count -gt 0) {
+            Write-Log ("Verified Steam Streaming Speakers active: {0} (Status={1})" -f $verified[0].InstanceId, $verified[0].Status)
+        } else {
+            Write-Log "WARNING: Steam Streaming Speakers device not immediately visible after registration."
+        }
+    } catch {
+        # Best-effort optional enhancement: never abort nnStream Host installation.
+        Write-Log "WARNING: EnableLocalSteamAudio failed (non-fatal): $($_.Exception.Message)"
+    }
+}
+
 function Invoke-ConfigureFirewall {
     $exePath = Join-Path $InstallDir "nnstream-host.exe"
     Write-Log "Configuring Windows Firewall rules for $exePath (TCP 48990 / UDP 48991)..."
@@ -514,11 +580,12 @@ function Invoke-RemoveFirewall {
 
 try {
     switch ($Action) {
-        "InstallZakoVDD"    { Invoke-InstallZakoVDD }
-        "UninstallZakoVDD"  { Invoke-UninstallZakoVDD }
-        "InstallViGEmBus"   { Invoke-InstallViGEmBus }
-        "ConfigureFirewall" { Invoke-ConfigureFirewall }
-        "RemoveFirewall"    { Invoke-RemoveFirewall }
+        "InstallZakoVDD"        { Invoke-InstallZakoVDD }
+        "UninstallZakoVDD"      { Invoke-UninstallZakoVDD }
+        "InstallViGEmBus"       { Invoke-InstallViGEmBus }
+        "EnableLocalSteamAudio" { Invoke-EnableLocalSteamAudio }
+        "ConfigureFirewall"     { Invoke-ConfigureFirewall }
+        "RemoveFirewall"        { Invoke-RemoveFirewall }
     }
     exit 0
 } catch {

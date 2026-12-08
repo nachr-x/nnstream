@@ -990,6 +990,15 @@ struct NNStreamApp: App {
                 )
                 .disabled(session.isConnected && !session.hostSupportsClipboardText)
 
+                Toggle(
+                    l10n.menuMuteHostAudio,
+                    isOn: Binding(
+                        get: { session.isConnected ? (session.muteHostAudio && session.hostHasVirtualAudio) : session.muteHostAudio },
+                        set: { session.setMuteHostAudioLive($0) }
+                    )
+                )
+                .disabled(session.isConnected && !session.hostHasVirtualAudio)
+
                 Toggle(l10n.menuAutoFullScreen, isOn: $session.autoFullScreenOnConnect)
 
                 Divider()
@@ -1434,6 +1443,7 @@ struct ContentView: View {
                             Toggle(l10n.toggleVirtualDisplay, isOn: $session.useVirtualDisplay)
                             Toggle(l10n.toggleKeepVirtualDisplayOnDisconnect, isOn: $session.keepVirtualDisplayOnDisconnect)
                                 .disabled(!session.useVirtualDisplay)
+                            Toggle(l10n.toggleMuteHostAudio, isOn: $session.muteHostAudio)
                             Toggle(l10n.toggleGamepad, isOn: $session.gamepadEnabled)
                             Toggle(l10n.toggleAutoMouseLock, isOn: $session.autoRelativeMouseEnabled)
                             Toggle(l10n.toggleSwapCmdCtrl, isOn: $session.swapCommandToCtrl)

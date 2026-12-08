@@ -43,6 +43,7 @@ public:
                ServerCallbacks callbacks,
                std::string& out_error);
     void Stop();
+    void UpdateServerCapabilities(uint32_t capabilities);
 
     bool SendUdpToClient(const uint8_t* data, size_t len);
     bool SendControlMessage(nn::proto::ControlMsgType type, const void* payload, uint32_t payload_len);
@@ -98,6 +99,7 @@ private:
     std::string client_ip_;
 
     nn::proto::ServerHello server_hello_{};
+    std::atomic<uint32_t> server_capabilities_{0};
     ServerCallbacks callbacks_{};
 
     std::thread tcp_thread_;

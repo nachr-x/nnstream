@@ -1,5 +1,6 @@
 #include "video_encoder.hpp"
 #include "audio_capture.hpp"
+#include "audio_router.hpp"
 #include "clipboard_sync.hpp"
 #include "display_manager.hpp"
 #include "dxgi_capture.hpp"
@@ -67,6 +68,7 @@ public:
     bool Start() {
         timeBeginPeriod(1);
         nn::win::SyncThreadToInputDesktop();
+        audio_router_.RecoverFromCrashState();
 
         status_writer_.Initialize();
         local_ip_ = nn::win::QueryLocalIpv4();
@@ -95,7 +97,9 @@ public:
         nn::proto::ServerHello hello{};
         hello.protocol_version = nn::proto::kProtocolVersion;
         hello.server_udp_port = nn::proto::kDefaultMediaPort;
-        hello.capabilities = nn::proto::kCapClipboardText | nn::proto::kCapPowerControl;
+        has_virtual_audio_ = audio_router_.HasVirtualAudioDevice();
+        hello.capabilities = nn::proto::kCapClipboardText | nn::proto::kCapPowerControl |
+                             (has_virtual_audio_.load() ? nn::proto::kCapVirtualAudio : 0u);
         hello.has_virtual_display_driver = display_mgr_.HasVirtualDisplayDriver() ? 1 : 0;
         hello.has_vigem_driver = injector_->HasGamepadDriver() ? 1 : 0;
         std::snprintf(hello.gpu_name, sizeof(hello.gpu_name), "%s", detected_gpu_label.c_str());
@@ -147,6 +151,7 @@ public:
         std::cout << "[nnstream-host] Listening on TCP " << nn::proto::kDefaultControlPort
                   << " / UDP " << nn::proto::kDefaultMediaPort << " (LAN IP: " << local_ip_ << ")\n"
                   << "  Virtual Display Driver detected: " << (hello.has_virtual_display_driver ? "YES" : "NO") << "\n"
+                  << "  Virtual Audio Sink detected:     " << (has_virtual_audio_.load() ? "YES" : "NO") << "\n"
                   << "  ViGEmBus Xbox Gamepad Driver:    " << (hello.has_vigem_driver ? "YES" : "NO") << "\n";
         return true;
     }
@@ -162,6 +167,8 @@ public:
         snap.has_vigem = has_vigem_ ? 1 : 0;
         snap.hdr_active = active_hdr_.load() ? 1 : 0;
         snap.vdd_warm_standby = (!streaming_.load() && display_mgr_.HasPendingVirtualDisplay()) ? 1 : 0;
+        snap.has_virtual_audio = has_virtual_audio_.load() ? 1 : 0;
+        snap.audio_routed = audio_router_.IsAudioRouted() ? 1 : 0;
         {
             std::lock_guard<std::mutex> lock(cfg_mutex_);
             snap.width = active_width_.load();
@@ -179,6 +186,25 @@ public:
         if (local_ip_.empty() || local_ip_ == "127.0.0.1") {
             local_ip_ = nn::win::QueryLocalIpv4();
         }
+    }
+
+    void RefreshVirtualAudioPresence() {
+        const bool detected = audio_router_.HasVirtualAudioDevice();
+        if (detected != has_virtual_audio_.exchange(detected)) {
+            const uint32_t caps = nn::proto::kCapClipboardText | nn::proto::kCapPowerControl |
+                                  (detected ? nn::proto::kCapVirtualAudio : 0u);
+            server_.UpdateServerCapabilities(caps);
+            std::cout << "[Host] Virtual Audio Sink presence changed: " << (detected ? "YES" : "NO") << "\n";
+        }
+    }
+
+    void RestoreAudioNow() {
+        std::cout << "[Host] Manual default audio restore requested; restoring original default audio endpoint...\n";
+        audio_router_.RestoreOriginalDefault();
+        if (streaming_.load()) {
+            audio_capture_.SetTargetDevice(L"");
+        }
+        PublishStatus();
     }
 
     void Stop() {
@@ -255,11 +281,6 @@ private:
         last_idr_request_us_ = 0;
         force_idr_ = true;
         PublishStatus();
-        if ((cfg.flags & nn::proto::kConfigAudioEnabled) != 0) {
-            audio_capture_.Start([this](const uint8_t* data, size_t len) {
-                server_.SendUdpToClient(data, len);
-            });
-        }
         const bool clip_enabled =
             ((cfg.flags & nn::proto::kConfigClipboardSyncEnabled) != 0) && server_.ClientSupportsClipboardText();
         clipboard_sync_.SetEnabled(clip_enabled);
@@ -277,6 +298,12 @@ private:
         }
         if (stream_thread_.joinable()) {
             stream_thread_.join();
+        }
+        // Always stop audio capture again after StreamLoop exits (guards against race during startup)
+        // and immediately restore host default audio on disconnect (never wait for 5-min VDD grace).
+        audio_capture_.Stop();
+        if (display_action != DisplayStopAction::KeepForReconnect) {
+            audio_router_.RestoreOriginalDefault();
         }
         if (display_action == DisplayStopAction::ImmediateRestore) {
             vdd_restore_deadline_ms_ = 0;
@@ -304,12 +331,22 @@ private:
     }
 
     void UpdateConfig(const nn::proto::StreamConfig& cfg) {
+        bool audio_enabled_changed = false;
+        bool mute_host_changed = false;
+        bool want_audio = false;
+        bool want_mute_host = false;
         {
             std::lock_guard<std::mutex> lock(cfg_mutex_);
             const bool resolution_or_fps_changed =
                 (cfg.width != active_cfg_.width || cfg.height != active_cfg_.height || cfg.fps != active_cfg_.fps ||
                  cfg.codec != active_cfg_.codec);
             const bool bitrate_changed = (cfg.bitrate_kbps != active_cfg_.bitrate_kbps);
+            const bool prev_audio = (active_cfg_.flags & nn::proto::kConfigAudioEnabled) != 0;
+            const bool prev_mute = (active_cfg_.flags & nn::proto::kConfigMuteHostAudio) != 0;
+            want_audio = (cfg.flags & nn::proto::kConfigAudioEnabled) != 0;
+            want_mute_host = (cfg.flags & nn::proto::kConfigMuteHostAudio) != 0;
+            audio_enabled_changed = (want_audio != prev_audio);
+            mute_host_changed = (want_mute_host != prev_mute);
             active_cfg_ = cfg;
             keep_vdd_on_disconnect_ = (cfg.flags & nn::proto::kConfigKeepVirtualDisplayOnDisconnect) != 0;
             if (resolution_or_fps_changed) {
@@ -318,9 +355,38 @@ private:
                 pending_bitrate_kbps_ = cfg.bitrate_kbps;
             }
         }
+        if (streaming_.load() && (audio_enabled_changed || mute_host_changed)) {
+            if (!want_audio) {
+                audio_capture_.Stop();
+                audio_router_.RestoreOriginalDefault();
+            } else {
+                std::wstring target_audio_id;
+                audio_router_.ApplyForStream(want_mute_host, /*allow_headless_fallback=*/true, target_audio_id);
+                if (audio_enabled_changed) {
+                    StartAudioCapture(target_audio_id);
+                } else {
+                    audio_capture_.SetTargetDevice(target_audio_id);
+                }
+            }
+            PublishStatus();
+        }
         const bool clip_enabled =
             ((cfg.flags & nn::proto::kConfigClipboardSyncEnabled) != 0) && server_.ClientSupportsClipboardText();
         clipboard_sync_.SetEnabled(clip_enabled);
+    }
+
+    void StartAudioCapture(const std::wstring& target_audio_id) {
+        audio_capture_.Start(
+            [this](const uint8_t* data, size_t len) { server_.SendUdpToClient(data, len); },
+            target_audio_id,
+            [this]() -> std::wstring {
+                std::wstring fallback_id;
+                if (audio_router_.TryActivateHeadlessFallback(fallback_id)) {
+                    PublishStatus();
+                    return fallback_id;
+                }
+                return {};
+            });
     }
 
     nn::proto::PowerActionResponse HandlePowerAction(const nn::proto::PowerActionRequest& req) {
@@ -426,6 +492,24 @@ private:
         } else if (display_mgr_.HasPendingVirtualDisplay()) {
             std::cout << "[Stream] Virtual display disabled for this session; restoring original display topology...\n";
             display_mgr_.RestoreOriginalTopology();
+        }
+
+        // Apply audio routing AFTER display topology switch so exclusive VDD disabling HDMI audio
+        // cleanly triggers headless virtual-sink fallback without race conditions.
+        {
+            std::lock_guard<std::mutex> lock(cfg_mutex_);
+            cfg = active_cfg_;
+        }
+        const bool want_audio = (cfg.flags & nn::proto::kConfigAudioEnabled) != 0;
+        const bool want_mute_host = (cfg.flags & nn::proto::kConfigMuteHostAudio) != 0;
+        if (streaming_.load() && want_audio) {
+            std::wstring target_audio_id;
+            audio_router_.ApplyForStream(want_mute_host, /*allow_headless_fallback=*/true, target_audio_id);
+            PublishStatus();
+            StartAudioCapture(target_audio_id);
+        } else {
+            audio_router_.RestoreOriginalDefault();
+            PublishStatus();
         }
 
         nn::win::DxgiCapture capture;
@@ -596,6 +680,21 @@ private:
                             }
                         }
                     }
+                    // Re-verify audio routing after desktop/session switch (e.g. Lock Screen -> Desktop logon).
+                    {
+                        nn::proto::StreamConfig latest_cfg{};
+                        {
+                            std::lock_guard<std::mutex> lock(cfg_mutex_);
+                            latest_cfg = active_cfg_;
+                        }
+                        if ((latest_cfg.flags & nn::proto::kConfigAudioEnabled) != 0) {
+                            const bool latest_mute = (latest_cfg.flags & nn::proto::kConfigMuteHostAudio) != 0;
+                            std::wstring target_audio_id;
+                            audio_router_.ApplyForStream(latest_mute, /*allow_headless_fallback=*/true, target_audio_id);
+                            audio_capture_.SetTargetDevice(target_audio_id);
+                            PublishStatus();
+                        }
+                    }
                     next_paced_frame_us = 0;
                     init_pipeline();
                 }
@@ -693,6 +792,7 @@ private:
     }
 
     nn::win::DisplayManager display_mgr_;
+    nn::win::AudioRouter audio_router_;
     nn::win::AudioCapture audio_capture_;
     nn::win::ClipboardSync clipboard_sync_;
     std::unique_ptr<nn::win::IInputInjector> injector_;
@@ -702,6 +802,7 @@ private:
     std::string local_ip_;
     bool has_vdd_ = false;
     bool has_vigem_ = false;
+    std::atomic<bool> has_virtual_audio_{false};
 
     std::mutex cfg_mutex_;
     nn::proto::StreamConfig active_cfg_{};
@@ -751,20 +852,24 @@ int RunWorkerMode(bool redirect_to_log) {
 
     HANDLE stop_evt = OpenEventW(SYNCHRONIZE, FALSE, nn::win::kWorkerStopEventName);
     HANDLE restore_evt = OpenEventW(SYNCHRONIZE, FALSE, nn::win::kWorkerRestoreDisplayEventName);
+    HANDLE restore_audio_evt = OpenEventW(SYNCHRONIZE, FALSE, nn::win::kWorkerRestoreAudioEventName);
 
     HostApp app;
     if (!app.Start()) {
+        if (restore_audio_evt) CloseHandle(restore_audio_evt);
         if (restore_evt) CloseHandle(restore_evt);
         if (stop_evt) CloseHandle(stop_evt);
         return 1;
     }
 
     uint64_t last_status_ms = GetTickCount64();
+    uint64_t last_audio_probe_ms = last_status_ms;
     while (!g_quit) {
-        HANDLE waits[2]{};
+        HANDLE waits[3]{};
         DWORD wait_count = 0;
         DWORD stop_idx = 0xFFFFFFFFu;
         DWORD restore_idx = 0xFFFFFFFFu;
+        DWORD restore_audio_idx = 0xFFFFFFFFu;
         if (stop_evt) {
             stop_idx = wait_count;
             waits[wait_count++] = stop_evt;
@@ -772,6 +877,10 @@ int RunWorkerMode(bool redirect_to_log) {
         if (restore_evt) {
             restore_idx = wait_count;
             waits[wait_count++] = restore_evt;
+        }
+        if (restore_audio_evt) {
+            restore_audio_idx = wait_count;
+            waits[wait_count++] = restore_audio_evt;
         }
 
         if (wait_count > 0) {
@@ -783,6 +892,9 @@ int RunWorkerMode(bool redirect_to_log) {
             if (restore_idx != 0xFFFFFFFFu && w == WAIT_OBJECT_0 + restore_idx) {
                 app.RestoreDisplayNowIfIdle();
             }
+            if (restore_audio_idx != 0xFFFFFFFFu && w == WAIT_OBJECT_0 + restore_audio_idx) {
+                app.RestoreAudioNow();
+            }
         } else {
             Sleep(250);
         }
@@ -790,6 +902,10 @@ int RunWorkerMode(bool redirect_to_log) {
         app.TickIdleDisplayRestore();
 
         const uint64_t now_ms = GetTickCount64();
+        if (now_ms >= last_audio_probe_ms + 5000ULL) {
+            last_audio_probe_ms = now_ms;
+            app.RefreshVirtualAudioPresence();
+        }
         if (now_ms >= last_status_ms + 1000ULL) {
             last_status_ms = now_ms;
             app.RefreshLocalIpIfNeeded();
@@ -798,6 +914,7 @@ int RunWorkerMode(bool redirect_to_log) {
     }
 
     app.Stop();
+    if (restore_audio_evt) CloseHandle(restore_audio_evt);
     if (restore_evt) CloseHandle(restore_evt);
     if (stop_evt) CloseHandle(stop_evt);
     return 0;

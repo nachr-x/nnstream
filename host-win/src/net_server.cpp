@@ -38,6 +38,7 @@ bool NetServer::Start(uint16_t control_port,
                       std::string& out_error) {
     Stop();
     server_hello_ = server_hello;
+    server_capabilities_ = server_hello.capabilities;
     callbacks_ = std::move(callbacks);
 
     // 1. Create TCP control listener (TCP_NODELAY enabled).
@@ -83,6 +84,10 @@ bool NetServer::Start(uint16_t control_port,
     tcp_thread_ = std::thread(&NetServer::TcpAcceptLoop, this);
     udp_thread_ = std::thread(&NetServer::UdpRecvLoop, this);
     return true;
+}
+
+void NetServer::UpdateServerCapabilities(uint32_t capabilities) {
+    server_capabilities_.store(capabilities);
 }
 
 void NetServer::Stop() {
@@ -375,7 +380,9 @@ void NetServer::HandleTcpClient(SOCKET client_sock, const sockaddr_in& client_ad
                         client_udp_addr_.sin_port = htons(hello.client_udp_port);
                         has_client_udp_addr_ = true;
                     }
-                    SendControlMessage(nn::proto::ControlMsgType::ServerHello, &server_hello_, sizeof(server_hello_));
+                    nn::proto::ServerHello sh = server_hello_;
+                    sh.capabilities = server_capabilities_.load();
+                    SendControlMessage(nn::proto::ControlMsgType::ServerHello, &sh, sizeof(sh));
                 }
                 break;
             }

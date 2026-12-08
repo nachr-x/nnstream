@@ -8,6 +8,7 @@
 Run `nnStream-Host-Setup-<version>-x64.exe` as Administrator:
 - **Core (Required)**: Installs `nnstream-host.exe` to `C:\Program Files\nnStream\`, opens inbound Windows Firewall rules (`TCP 48990` / `UDP 48991`), and registers the auto-start `nnStreamService` and system tray app.
 - **Virtual Display Driver (Recommended)**: Installs WHQL-signed **ZakoVDD** — ideal for headless PCs or running an independent 4K/5K 120Hz HDR display separate from your physical monitor.
+- **Steam Virtual Audio (Recommended)**: Enables Steam's local WHQL-signed virtual audio driver (`Steam Streaming Speakers`) for muting host speakers and playing audio on PCs without a physical sound card. Skipped if Steam is not installed; **VB-CABLE** is also auto-detected.
 - **Virtual Gamepad Driver (Optional)**: Installs WHQL-signed **ViGEmBus** for virtual Xbox 360 controller passthrough.
 
 ### System Tray Status Dot
@@ -16,7 +17,7 @@ The bottom-right status dot on the tray icon shows live host state:
 - **Blue**: Actively streaming
 - **Grey**: Host service stopped
 
-Click the tray icon to **Copy Local IP**, **Restore Physical Display Now**, toggle **Start at Boot**, **Restart / Stop Service**, **Open Log File**, or switch **Language / 语言** (`Auto / English / 简体中文`).
+Click the tray icon to **Copy Local IP**, toggle **Start at Boot**, **Restart / Stop Service**, **Open Log File**, or switch **Language / 语言**. When relevant, **Restore Original Display**, **Restore Default Audio Device**, and **Enable Local Steam Virtual Audio** also appear automatically.
 
 ### Uninstallation
 Uninstall **nnStream Host** from Windows **Settings → Apps → Installed apps**. The uninstaller automatically stops and removes the service, firewall rules, and program files.
@@ -70,3 +71,11 @@ Yes. `nnStream` exclusively uses Microsoft WHQL-signed drivers (ZakoVDD and ViGE
 
 ### Q6: My Mac display doesn't support HDR (or colors look washed out)
 Simply uncheck **Enable 10-bit HDR** in the macOS client before connecting to switch to standard **SDR mode** — it supports full resolution and refresh rates with accurate colors. If Windows itself does not have HDR enabled (or the GPU only supports 8-bit encoding), the host also falls back to SDR automatically.
+
+### Q7: Host speakers still play audio, or there is no sound on a VM / PC without a sound card
+**Mute host audio during stream** is enabled by default on macOS. `nnStream` switches Windows playback to a virtual audio device while streaming and restores your original device on disconnect (including automatic recovery after crashes).
+
+If it is not active, set up a virtual audio device:
+1. **Steam installed**: Keep **Enable Local Steam Virtual Audio Driver** checked in the installer, or click **Enable Local Steam Virtual Audio** in the tray menu if Steam was installed later (WHQL-signed, no reboot needed).
+2. **No Steam**: Install **VB-CABLE** — the host detects it automatically.
+3. **Older games**: A few older games launched before streaming may not follow device switches; restart the game if needed.
