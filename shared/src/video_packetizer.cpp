@@ -34,6 +34,22 @@ uint16_t ComputeVideoShardPayloadForMtu(uint32_t interface_mtu) {
     return static_cast<uint16_t>(std::clamp<uint32_t>(candidate, 512u, proto::kVideoShardPayloadSize));
 }
 
+uint16_t ComputeEffectiveVideoShardPayload(uint32_t host_route_mtu,
+                                           uint16_t client_mtu,
+                                           uint32_t target_bitrate_kbps) {
+    constexpr uint32_t kLowBitrateThresholdKbps = 60000u;
+    constexpr uint32_t kSafeTunnelMtu = 1280u;
+
+    uint32_t effective_mtu = (host_route_mtu >= 576u) ? host_route_mtu : 1500u;
+    if (client_mtu >= 576u) {
+        effective_mtu = std::min<uint32_t>(effective_mtu, client_mtu);
+    }
+    if (target_bitrate_kbps > 0 && target_bitrate_kbps < kLowBitrateThresholdKbps) {
+        effective_mtu = std::min<uint32_t>(effective_mtu, kSafeTunnelMtu);
+    }
+    return ComputeVideoShardPayloadForMtu(effective_mtu);
+}
+
 PacketizedFrame VideoPacketizer::Packetize(uint32_t frame_id,
                                            const uint8_t* frame_data,
                                            size_t frame_size,
@@ -137,21 +153,52 @@ PacketizedFrame VideoPacketizer::Packetize(uint32_t frame_id,
     }
 
     // Smooth UDP pacing:
-    // Small frames (<= 24 packets, ~33KB) blast immediately with 0 pacing delay.
-    // Larger 4K/5K frames spread bursts up to 50% of the frame budget, capped at ~2.5x target
-    // bitrate (100..650 Mbps) to prevent Wi-Fi/router queue drops without hurting 120Hz latency.
-    if (out.datagrams.size() > 24 && target_fps > 0) {
+    // - High-bitrate LAN (>= 60 Mbps): small frames (<= 24 packets) blast immediately; larger frames
+    //   spread up to 50% of frame budget at ~2.5x target bitrate (100..650 Mbps) to preserve 120Hz latency.
+    // - Low-bitrate WAN/VPN (< 60 Mbps): start smoothing above 8 packets and strictly honor the ~1.5x
+    //   target wire-rate cap (including ~60B IP/UDP/WireGuard header overhead) for ALL frames (including
+    //   large scene-cut P-frames and 150-200KB IDRs), allowing multi-frame spread up to 2.5x frame budget
+    //   so large frames never spike to 60-85 Mbps and trip VPS/ISP rate policers.
+    constexpr uint32_t kLowBitrateThresholdKbps = 60000u;
+    constexpr uint64_t kWireOverheadBytesPerPacket = 60ULL;
+    const bool low_bitrate_mode = (target_bitrate_kbps > 0 && target_bitrate_kbps < kLowBitrateThresholdKbps);
+    const size_t min_paced_packets = low_bitrate_mode ? 8u : 24u;
+
+    if (out.datagrams.size() > min_paced_packets && target_fps > 0) {
         const uint32_t frame_budget_us = 1000000u / target_fps;
-        const uint32_t max_window_us = (frame_budget_us * 50u) / 100u;
-        const uint32_t by_window = max_window_us / static_cast<uint32_t>(out.datagrams.size());
-        const uint64_t burst_kbps = std::clamp<uint64_t>(
-            static_cast<uint64_t>(target_bitrate_kbps) * 5ULL / 2ULL,
-            100000ULL,
-            650000ULL);
-        const uint64_t avg_dgram_bits = static_cast<uint64_t>(kMinVideoDatagramSize + shard_payload) * 8ULL;
-        const uint32_t target_burst_us = static_cast<uint32_t>(
-            std::max<uint64_t>(1ULL, (avg_dgram_bits * 1000ULL) / burst_kbps));
-        out.pacing_interval_us = std::min(by_window, target_burst_us);
+        if (low_bitrate_mode) {
+            const uint32_t max_burst_window_us = (frame_budget_us * 250u) / 100u; // Hard cap: 2.5x frame budget
+            const uint32_t by_max_window = max_burst_window_us / static_cast<uint32_t>(out.datagrams.size());
+            const uint64_t burst_kbps = std::clamp<uint64_t>(
+                static_cast<uint64_t>(target_bitrate_kbps) * 3ULL / 2ULL,
+                12000ULL,
+                100000ULL);
+            uint64_t total_wire_bytes = 0;
+            for (const auto& dg : out.datagrams) {
+                total_wire_bytes += dg.bytes.size() + kWireOverheadBytesPerPacket;
+            }
+            const uint64_t avg_wire_bits =
+                (total_wire_bytes * 8ULL) / static_cast<uint64_t>(out.datagrams.size());
+            const uint32_t target_burst_us = static_cast<uint32_t>(
+                std::max<uint64_t>(1ULL, (avg_wire_bits * 1000ULL) / burst_kbps));
+            out.pacing_interval_us = std::min(by_max_window, target_burst_us);
+        } else {
+            const uint32_t max_window_us = (frame_budget_us * 50u) / 100u;
+            const uint32_t by_window = max_window_us / static_cast<uint32_t>(out.datagrams.size());
+            const uint64_t burst_kbps = std::clamp<uint64_t>(
+                static_cast<uint64_t>(target_bitrate_kbps) * 5ULL / 2ULL,
+                100000ULL,
+                650000ULL);
+            uint64_t total_dgram_bytes = 0;
+            for (const auto& dg : out.datagrams) {
+                total_dgram_bytes += dg.bytes.size();
+            }
+            const uint64_t avg_dgram_bits =
+                (total_dgram_bytes * 8ULL) / static_cast<uint64_t>(out.datagrams.size());
+            const uint32_t target_burst_us = static_cast<uint32_t>(
+                std::max<uint64_t>(1ULL, (avg_dgram_bits * 1000ULL) / burst_kbps));
+            out.pacing_interval_us = std::min(by_window, target_burst_us);
+        }
     } else {
         out.pacing_interval_us = 0;
     }
@@ -175,6 +222,7 @@ void VideoDepacketizer::Reset() {
 
 void VideoDepacketizer::PruneOlderThan(uint32_t min_frame_id,
                                        bool& out_dropped,
+                                       bool& out_pruned_idr,
                                        uint32_t& out_dropped_id,
                                        uint32_t& out_expected_shards,
                                        uint32_t& out_lost_shards,
@@ -183,6 +231,9 @@ void VideoDepacketizer::PruneOlderThan(uint32_t min_frame_id,
         if (it->first < min_frame_id) {
             const FrameState& f = it->second;
             out_dropped = true;
+            if ((f.frame_flags & proto::kVideoFlagIdr) != 0) {
+                out_pruned_idr = true;
+            }
             out_dropped_id = std::max(out_dropped_id, it->first);
             ++dropped_frames_;
             ++out_dropped_frames;
@@ -252,34 +303,40 @@ DepacketizerResult VideoDepacketizer::PushDatagram(const uint8_t* data, size_t l
         return res;
     }
 
+    // While waiting for an IDR keyframe after a broken chain, ignore subsequent P-frames BEFORE
+    // advancing highest_seen_frame_id_ / pruning so useless P-frames never evict an in-flight IDR.
+    const bool shard_is_idr = (vh.frame_flags & proto::kVideoFlagIdr) != 0;
+    if (awaiting_idr_ && !shard_is_idr) {
+        res.request_idr = true;
+        res.idr_reason = IdrRequestReason::AwaitingIdr;
+        res.dropped_frame_id = last_delivered_frame_id_;
+        return res;
+    }
+
     if (vh.frame_id > highest_seen_frame_id_) {
         highest_seen_frame_id_ = vh.frame_id;
         if (highest_seen_frame_id_ > max_inflight_frames_) {
             const uint32_t min_keep = highest_seen_frame_id_ - max_inflight_frames_ + 1;
             bool dropped = false;
+            bool pruned_idr = false;
             uint32_t dropped_id = 0;
             uint32_t pruned_expected = 0;
             uint32_t pruned_lost = 0;
             uint32_t pruned_dropped_frames = 0;
-            PruneOlderThan(min_keep, dropped, dropped_id, pruned_expected, pruned_lost, pruned_dropped_frames);
+            PruneOlderThan(min_keep, dropped, pruned_idr, dropped_id, pruned_expected, pruned_lost, pruned_dropped_frames);
             res.expected_data_shards += pruned_expected;
             res.lost_data_shards += pruned_lost;
             res.dropped_frames += pruned_dropped_frames;
+            if (pruned_idr) {
+                res.pruned_idr = true;
+            }
             if (dropped) {
                 awaiting_idr_ = true;
                 res.request_idr = true;
+                res.idr_reason = IdrRequestReason::Prune;
                 res.dropped_frame_id = dropped_id;
             }
         }
-    }
-
-    // While waiting for an IDR keyframe after a broken chain, ignore subsequent P-frames so
-    // we don't waste FEC/reassembly work or feed broken references into VideoToolbox.
-    const bool shard_is_idr = (vh.frame_flags & proto::kVideoFlagIdr) != 0;
-    if (awaiting_idr_ && !shard_is_idr) {
-        res.request_idr = true;
-        res.dropped_frame_id = res.dropped_frame_id != 0 ? res.dropped_frame_id : last_delivered_frame_id_;
-        return res;
     }
 
     auto& frame = inflight_[vh.frame_id];
@@ -359,14 +416,18 @@ DepacketizerResult VideoDepacketizer::PushDatagram(const uint8_t* data, size_t l
 
         // Latest-frame-wins: drop any older incomplete frames once a newer frame finishes.
         bool dropped = false;
+        bool pruned_idr = false;
         uint32_t dropped_id = 0;
         uint32_t pruned_expected = 0;
         uint32_t pruned_lost = 0;
         uint32_t pruned_dropped_frames = 0;
-        PruneOlderThan(delivered_id, dropped, dropped_id, pruned_expected, pruned_lost, pruned_dropped_frames);
+        PruneOlderThan(delivered_id, dropped, pruned_idr, dropped_id, pruned_expected, pruned_lost, pruned_dropped_frames);
         res.expected_data_shards += pruned_expected;
         res.lost_data_shards += pruned_lost;
         res.dropped_frames += pruned_dropped_frames;
+        if (pruned_idr) {
+            res.pruned_idr = true;
+        }
 
         if (!is_idr && (!has_delivered_ || dropped || has_gap)) {
             if (!dropped && has_gap) {
@@ -381,6 +442,7 @@ DepacketizerResult VideoDepacketizer::PushDatagram(const uint8_t* data, size_t l
             awaiting_idr_ = true;
             res.frame_ready = false;
             res.request_idr = true;
+            res.idr_reason = dropped ? IdrRequestReason::Prune : IdrRequestReason::FrameGap;
             res.dropped_frame_id = dropped ? dropped_id : (has_gap ? (delivered_id - 1) : delivered_id);
             inflight_.erase(delivered_id);
             has_delivered_ = true;

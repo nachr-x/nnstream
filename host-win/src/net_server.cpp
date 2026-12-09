@@ -411,7 +411,7 @@ void NetServer::HandleTcpClient(SOCKET client_sock, const sockaddr_in& client_ad
             }
             case nn::proto::ControlMsgType::RequestIdr: {
                 if (callbacks_.on_request_idr) {
-                    callbacks_.on_request_idr();
+                    callbacks_.on_request_idr("tcp");
                 }
                 break;
             }
@@ -636,7 +636,7 @@ void NetServer::UdpRecvLoop() {
                     nn::proto::VideoFeedbackPacket fb{};
                     std::memcpy(&fb, body, sizeof(fb));
                     if (fb.request_idr && callbacks_.on_request_idr) {
-                        callbacks_.on_request_idr();
+                        callbacks_.on_request_idr("udp");
                     }
                 }
                 break;

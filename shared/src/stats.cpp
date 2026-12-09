@@ -8,6 +8,7 @@ namespace nn::stats {
 void RollingStats::Reset() {
     samples_.clear();
     loss_samples_.clear();
+    rx_buckets_.clear();
     last_frame_ts_us_ = 0;
     smoothed_rtt_ms_ = 0.0;
     fec_recovered_stripes_ = 0;
@@ -25,6 +26,21 @@ void RollingStats::RecordFrame(uint64_t now_us, size_t frame_bytes, double decod
     samples_.push_back(FrameSample{now_us, frame_bytes, interval_ms, decode_ms, host_encode_ms});
     while (!samples_.empty() && now_us > samples_.front().ts_us + kWindowUs) {
         samples_.pop_front();
+    }
+}
+
+void RollingStats::RecordUdpRxBytes(uint64_t now_us, size_t bytes) {
+    if (bytes == 0) {
+        return;
+    }
+    const uint64_t bucket_ts = (now_us / kRxBucketUs) * kRxBucketUs;
+    if (!rx_buckets_.empty() && rx_buckets_.back().bucket_ts_us == bucket_ts) {
+        rx_buckets_.back().bytes += bytes;
+    } else {
+        rx_buckets_.push_back(RxBucket{bucket_ts, bytes});
+    }
+    while (!rx_buckets_.empty() && now_us > rx_buckets_.front().bucket_ts_us + kWindowUs) {
+        rx_buckets_.pop_front();
     }
 }
 
@@ -56,6 +72,15 @@ void RollingStats::RecordPacketStats(uint64_t now_us,
 StreamStatsSnapshot RollingStats::Snapshot(uint64_t now_us) const {
     StreamStatsSnapshot snap;
     snap.rtt_ms = smoothed_rtt_ms_;
+
+    size_t rx_bytes = 0;
+    for (const auto& b : rx_buckets_) {
+        if (now_us > b.bucket_ts_us + kWindowUs) {
+            continue;
+        }
+        rx_bytes += b.bytes;
+    }
+    snap.rx_bitrate_mbps = (static_cast<double>(rx_bytes) * 8.0) / 1e6;
     if (has_loss_samples_) {
         uint64_t sum_expected = 0;
         uint64_t sum_lost = 0;

@@ -15,6 +15,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -215,7 +216,40 @@ size_t RouteRoundUp(size_t len) {
 
 std::atomic<uint32_t> gProbeSeq{1};
 
-nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
+uint16_t QueryLocalInterfaceMtuForSocket(int connectedSockFd) {
+    if (connectedSockFd < 0) return 0;
+    sockaddr_in localAddr{};
+    socklen_t localLen = sizeof(localAddr);
+    if (getsockname(connectedSockFd, reinterpret_cast<sockaddr *>(&localAddr), &localLen) != 0) {
+        return 0;
+    }
+
+    struct ifaddrs *ifaddr = nullptr;
+    if (getifaddrs(&ifaddr) != 0 || !ifaddr) {
+        return 0;
+    }
+
+    uint16_t resultMtu = 0;
+    for (struct ifaddrs *ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || !ifa->ifa_name || ifa->ifa_addr->sa_family != AF_INET) {
+            continue;
+        }
+        const auto *sa = reinterpret_cast<const sockaddr_in *>(ifa->ifa_addr);
+        if (sa->sin_addr.s_addr == localAddr.sin_addr.s_addr) {
+            struct ifreq ifr{};
+            std::strncpy(ifr.ifr_name, ifa->ifa_name, IFNAMSIZ - 1);
+            if (ioctl(connectedSockFd, SIOCGIFMTU, &ifr) == 0 &&
+                ifr.ifr_mtu >= 576 && ifr.ifr_mtu <= 65535) {
+                resultMtu = static_cast<uint16_t>(ifr.ifr_mtu);
+            }
+            break;
+        }
+    }
+    freeifaddrs(ifaddr);
+    return resultMtu;
+}
+
+nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c, uint16_t clientMtu) {
     nn::proto::StreamConfig cfg{};
     cfg.width = c.width;
     cfg.height = c.height;
@@ -225,6 +259,7 @@ nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
     cfg.codec = static_cast<uint8_t>(c.hdrEnabled ? nn::proto::CodecType::Hevc10BitHdr
                                                   : nn::proto::CodecType::Hevc8Bit);
     cfg.intra_refresh_frames = 30;
+    cfg.client_mtu = clientMtu;
     cfg.flags = 0;
     if (c.hdrEnabled) cfg.flags |= nn::proto::kConfigHdrEnabled;
     if (c.useVirtualDisplay) {
@@ -253,6 +288,9 @@ nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
     std::atomic<uint32_t> _inputSeq;
     std::atomic<uint32_t> _pingSeq;
     std::atomic<uint64_t> _lastIdrFeedbackUs;
+    std::atomic<uint32_t> _consecutiveIdrRequests;
+    std::atomic<uint64_t> _idrStallStartUs;
+    std::atomic<uint16_t> _localRouteMtu;
     std::atomic<uint64_t> _sessionGen;
 
     nn::net::VideoDepacketizer _depacketizer;
@@ -277,6 +315,9 @@ nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c) {
         _inputSeq = 1;
         _pingSeq = 1;
         _lastIdrFeedbackUs = 0;
+        _consecutiveIdrRequests = 0;
+        _idrStallStartUs = 0;
+        _localRouteMtu = 0;
         _sessionGen = 0;
         _clipboardSendQueue = dispatch_queue_create("com.nnstream.clipboard.send", DISPATCH_QUEUE_SERIAL);
         _serverGpuName = @"";
@@ -536,6 +577,9 @@ static NSString *LocText(NSString *zh, NSString *en) {
         _stats.Reset();
     }
     _lastIdrFeedbackUs = 0;
+    _consecutiveIdrRequests = 0;
+    _idrStallStartUs = 0;
+    _localRouteMtu = QueryLocalInterfaceMtuForSocket(tcpFd);
     _sessionGen.fetch_add(1);
     _running = true;
     _connected = true;
@@ -557,33 +601,82 @@ static NSString *LocText(NSString *zh, NSString *en) {
         if (rxUdpFd < 0) return;
 
         std::vector<uint8_t> buf(2048);
+        size_t rxBytesAccum = 0;
+        uint64_t lastRxFlushUs = NowMicros();
+        auto flushRxBytes = [&](uint64_t nowUs) {
+            if (rxBytesAccum > 0 && nowUs >= lastRxFlushUs + 25000ULL) {
+                std::lock_guard<std::mutex> lock(strong->_statsMutex);
+                strong->_stats.RecordUdpRxBytes(nowUs, rxBytesAccum);
+                rxBytesAccum = 0;
+                lastRxFlushUs = nowUs;
+            }
+        };
+        auto idrReasonName = [](nn::net::IdrRequestReason r) -> const char * {
+            switch (r) {
+                case nn::net::IdrRequestReason::Prune: return "prune";
+                case nn::net::IdrRequestReason::FrameGap: return "gap";
+                case nn::net::IdrRequestReason::AwaitingIdr: return "awaiting_idr";
+                default: return "none";
+            }
+        };
+
         while (strong->_running.load()) {
             ssize_t n = recv(rxUdpFd, buf.data(), buf.size(), 0);
             if (n < static_cast<ssize_t>(sizeof(nn::proto::UdpHeader))) {
                 if (!strong->_running.load()) break;
+                flushRxBytes(NowMicros());
                 continue;
             }
+            const uint64_t pktNowUs = NowMicros();
             nn::proto::UdpHeader uh{};
             std::memcpy(&uh, buf.data(), sizeof(uh));
             if (uh.magic != nn::proto::kMagic) continue;
 
             const auto ptype = static_cast<nn::proto::UdpPacketType>(uh.packet_type);
+            if (ptype == nn::proto::UdpPacketType::VideoShard || ptype == nn::proto::UdpPacketType::AudioFrame) {
+                rxBytesAccum += static_cast<size_t>(n);
+                flushRxBytes(pktNowUs);
+            }
             if (ptype == nn::proto::UdpPacketType::VideoShard) {
                 auto res = strong->_depacketizer.PushDatagram(buf.data(), static_cast<size_t>(n));
                 if (res.expected_data_shards > 0 || res.lost_data_shards > 0 ||
                     res.fec_recovered_stripes > 0 || res.dropped_frames > 0) {
                     std::lock_guard<std::mutex> lock(strong->_statsMutex);
-                    strong->_stats.RecordPacketStats(NowMicros(),
+                    strong->_stats.RecordPacketStats(pktNowUs,
                                                      res.expected_data_shards,
                                                      res.lost_data_shards,
                                                      res.fec_recovered_stripes,
                                                      res.dropped_frames);
                 }
                 if (res.request_idr) {
-                    const uint64_t nowUs = NowMicros();
+                    uint64_t expectedZero = 0;
+                    strong->_idrStallStartUs.compare_exchange_strong(expectedZero, pktNowUs);
+                    const uint32_t streak = strong->_consecutiveIdrRequests.load();
+                    const uint64_t cooldownUs = (streak == 0) ? 200000ULL : ((streak == 1) ? 350000ULL : 600000ULL);
                     uint64_t prevUs = strong->_lastIdrFeedbackUs.load();
-                    if (nowUs >= prevUs + 200000ULL &&
-                        strong->_lastIdrFeedbackUs.compare_exchange_strong(prevUs, nowUs)) {
+                    if (pktNowUs >= prevUs + cooldownUs &&
+                        strong->_lastIdrFeedbackUs.compare_exchange_strong(prevUs, pktNowUs)) {
+                        const uint32_t attempt = strong->_consecutiveIdrRequests.fetch_add(1) + 1;
+                        double rxMbps = 0.0;
+                        {
+                            std::lock_guard<std::mutex> lock(strong->_statsMutex);
+                            if (rxBytesAccum > 0) {
+                                strong->_stats.RecordUdpRxBytes(pktNowUs, rxBytesAccum);
+                                rxBytesAccum = 0;
+                                lastRxFlushUs = pktNowUs;
+                            }
+                            rxMbps = strong->_stats.Snapshot(pktNowUs).rx_bitrate_mbps;
+                        }
+                        if (NNDiagnosticLogHandler diag = strong.onDiagnosticLog) {
+                            NSString *msg = [NSString stringWithFormat:
+                                @"[Diag] IDR request: reason=%s dropped_frame=%u pruned_idr=%d attempt=%u rx=%.1fMbps",
+                                idrReasonName(res.idr_reason),
+                                res.dropped_frame_id,
+                                res.pruned_idr ? 1 : 0,
+                                attempt,
+                                rxMbps];
+                            diag(msg);
+                        }
                         nn::proto::VideoFeedbackPacket fb{};
                         fb.last_complete_frame_id = strong->_depacketizer.LastDeliveredFrameId();
                         fb.lost_frame_id = res.dropped_frame_id;
@@ -595,6 +688,21 @@ static NSString *LocText(NSString *zh, NSString *en) {
                     }
                 }
                 if (res.frame_ready) {
+                    const uint64_t stallStartUs = strong->_idrStallStartUs.exchange(0);
+                    const uint32_t attempts = strong->_consecutiveIdrRequests.exchange(0);
+                    if (stallStartUs > 0 && pktNowUs >= stallStartUs) {
+                        if (NNDiagnosticLogHandler diag = strong.onDiagnosticLog) {
+                            const double recoverMs = static_cast<double>(pktNowUs - stallStartUs) / 1000.0;
+                            const BOOL isIdrFrame = (res.frame.frame_flags & nn::proto::kVideoFlagIdr) != 0;
+                            NSString *msg = [NSString stringWithFormat:
+                                @"[Diag] Video recovered: frame_id=%u is_idr=%d recover_ms=%.1f attempts=%u",
+                                res.frame.frame_id,
+                                isIdrFrame ? 1 : 0,
+                                recoverMs,
+                                attempts];
+                            diag(msg);
+                        }
+                    }
                     NNVideoFrameHandler handler = strong.onVideoFrame;
                     if (handler) {
                         NSData *frameData = [NSData dataWithBytes:res.frame.data.data()
@@ -614,7 +722,7 @@ static NSString *LocText(NSString *zh, NSString *en) {
                     const size_t hdrSize = sizeof(nn::proto::UdpHeader) + sizeof(nn::proto::AudioPacketHeader);
                     NSData *pcm = [NSData dataWithBytes:buf.data() + hdrSize
                                                  length:static_cast<size_t>(n) - hdrSize];
-                    handler(pcm, ah.sample_rate, ah.channels, ah.format);
+                    handler(ah.seq, ah.timestamp_us, pcm, ah.sample_rate, ah.channels, ah.format, NO);
                 }
             } else if (ptype == nn::proto::UdpPacketType::Pong &&
                        static_cast<size_t>(n) == sizeof(nn::proto::UdpHeader) + sizeof(nn::proto::PingPacket)) {
@@ -733,14 +841,14 @@ static NSString *LocText(NSString *zh, NSString *en) {
     });
 
     // 6. Tell host to start streaming with user's configured resolution/FPS/bitrate/HDR.
-    nn::proto::StreamConfig protoCfg = ToProtoConfig(config);
+    nn::proto::StreamConfig protoCfg = ToProtoConfig(config, _localRouteMtu.load());
     [self sendControlType:nn::proto::ControlMsgType::StartStream payload:&protoCfg length:sizeof(protoCfg)];
     return YES;
 }
 
 - (void)updateConfig:(NNStreamConfigC)config {
     if (!_connected.load()) return;
-    nn::proto::StreamConfig protoCfg = ToProtoConfig(config);
+    nn::proto::StreamConfig protoCfg = ToProtoConfig(config, _localRouteMtu.load());
     [self sendControlType:nn::proto::ControlMsgType::UpdateConfig payload:&protoCfg length:sizeof(protoCfg)];
 }
 
@@ -1539,6 +1647,7 @@ static NSString *LocText(NSString *zh, NSString *en) {
     NNStreamStatsC out{};
     out.fps = s.fps;
     out.bitrateMbps = s.bitrate_mbps;
+    out.rxBitrateMbps = s.rx_bitrate_mbps;
     out.avgFrameIntervalMs = s.avg_frame_interval_ms;
     out.p95FrameIntervalMs = s.p95_frame_interval_ms;
     out.rttMs = s.rtt_ms;

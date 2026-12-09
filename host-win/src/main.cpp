@@ -48,13 +48,65 @@ uint64_t NowMicros() {
     return static_cast<uint64_t>(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
-void BusyWaitMicros(uint32_t us) {
-    if (us == 0) return;
-    const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(us);
-    while (std::chrono::steady_clock::now() < end) {
-        _mm_pause();
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+// Hybrid deadline waiter for paced UDP transmission:
+// Sleeps via high-resolution waitable timer (falling back to standard waitable timer on older Windows)
+// for multi-millisecond gaps, then spin-waits only the short sub-millisecond tail for microsecond accuracy.
+class HybridDeadlineWaiter {
+public:
+    HybridDeadlineWaiter() {
+        timer_ = CreateWaitableTimerExW(
+            nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (timer_) {
+            high_res_ = true;
+        } else {
+            timer_ = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+            high_res_ = false;
+        }
     }
-}
+
+    ~HybridDeadlineWaiter() {
+        if (timer_) {
+            CloseHandle(timer_);
+        }
+    }
+
+    HybridDeadlineWaiter(const HybridDeadlineWaiter&) = delete;
+    HybridDeadlineWaiter& operator=(const HybridDeadlineWaiter&) = delete;
+
+    void WaitUntil(std::chrono::steady_clock::time_point target, const std::atomic<bool>& running) {
+        using namespace std::chrono;
+        const int64_t sleep_margin_us = high_res_ ? 400 : 1200;
+        const int64_t min_sleep_us = high_res_ ? 1000 : 2200;
+        while (running.load(std::memory_order_relaxed)) {
+            const auto now = steady_clock::now();
+            if (now >= target) {
+                return;
+            }
+            const int64_t rem_us = duration_cast<microseconds>(target - now).count();
+            if (timer_ && rem_us >= min_sleep_us) {
+                const int64_t wait_us = rem_us - sleep_margin_us;
+                LARGE_INTEGER due{};
+                due.QuadPart = -wait_us * 10LL; // Relative 100ns units
+                if (SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
+                    WaitForSingleObject(timer_, INFINITE);
+                    continue;
+                }
+            }
+            while (running.load(std::memory_order_relaxed) && steady_clock::now() < target) {
+                _mm_pause();
+            }
+            return;
+        }
+    }
+
+private:
+    HANDLE timer_ = nullptr;
+    bool high_res_ = false;
+};
 
 struct SendJob {
     uint32_t frame_id = 0;
@@ -113,7 +165,7 @@ public:
             StopStream(force_restore ? DisplayStopAction::ImmediateRestore : DisplayStopAction::UseConfigPolicy);
         };
         cbs.on_update_config = [this](const nn::proto::StreamConfig& cfg) { UpdateConfig(cfg); };
-        cbs.on_request_idr = [this]() { RequestIdrFromClient(); };
+        cbs.on_request_idr = [this](const char* source) { RequestIdrFromClient(source); };
         cbs.on_mouse_abs = [this](const auto& p) {
             ++stat_mouse_abs_;
             injector_->InjectMouseAbs(p);
@@ -248,14 +300,16 @@ public:
     }
 
 private:
-    void RequestIdrFromClient() {
+    void RequestIdrFromClient(const char* source) {
         const uint64_t now_us = NowMicros();
         uint64_t prev_us = last_idr_request_us_.load();
-        if (now_us < prev_us + 150000ULL) {
+        // 300ms guard ensures paired UDP+TCP IDR feedback never triggers back-to-back IDR storms on jittery links.
+        if (now_us < prev_us + 300000ULL) {
             return;
         }
         if (last_idr_request_us_.compare_exchange_strong(prev_us, now_us)) {
             force_idr_ = true;
+            std::cout << "[Stream] IDR requested by client (source=" << (source ? source : "unknown") << ")\n";
         }
     }
 
@@ -575,37 +629,46 @@ private:
             return;
         }
 
-        // Detect outgoing interface MTU once per stream session (LAN 1500B -> 1360B unchanged;
-        // VPN/WireGuard e.g. 1420B -> 1340B to avoid UDP IP fragmentation).
+        // Detect outgoing interface MTU once per stream session and combine with client MTU + bitrate policy.
+        // LAN >= 60Mbps keeps full 1360B shard payload; WAN/VPN (< 60Mbps or tunnel MTU < 1500) shrinks to
+        // guarantee zero IP fragmentation even behind router-hosted WireGuard / PPPoE / cellular tunnels.
         const uint32_t route_mtu = server_.QueryClientRouteMtu();
-        const uint16_t max_shard_payload = nn::net::ComputeVideoShardPayloadForMtu(route_mtu);
-        std::cout << "[Stream] Route interface MTU=" << route_mtu << "B -> video shard payload="
-                  << max_shard_payload << "B\n";
+        const uint16_t initial_shard_payload =
+            nn::net::ComputeEffectiveVideoShardPayload(route_mtu, cfg.client_mtu, cfg.bitrate_kbps);
+        std::cout << "[Stream] Route MTU host=" << route_mtu << "B client=" << cfg.client_mtu
+                  << "B -> video shard payload=" << initial_shard_payload << "B\n";
 
         // Dedicated async packetize + paced UDP sender thread so network pacing NEVER stalls DXGI/encoder!
         std::mutex send_mtx;
         std::condition_variable send_cv;
         std::deque<SendJob> send_queue;
         std::atomic<bool> sender_running{true};
+        std::atomic<uint64_t> inflight_send_end_us{0};
 
-        std::thread sender_thread([&, max_shard_payload]() {
+        std::thread sender_thread([&, route_mtu]() {
             DWORD send_task_idx = 0;
             HANDLE send_mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &send_task_idx);
             nn::net::VideoPacketizer packetizer;
+            HybridDeadlineWaiter deadline_waiter;
 
             while (sender_running.load()) {
                 SendJob job;
+                size_t queue_after_pop = 0;
                 {
                     std::unique_lock<std::mutex> lk(send_mtx);
                     send_cv.wait(lk, [&]() { return !send_queue.empty() || !sender_running.load(); });
                     if (!sender_running.load() && send_queue.empty()) break;
                     job = std::move(send_queue.front());
                     send_queue.pop_front();
+                    queue_after_pop = send_queue.size();
                 }
 
                 uint16_t flags = nn::proto::kVideoFlagNone;
                 if (job.encoded.is_idr) flags |= nn::proto::kVideoFlagIdr;
                 if (job.encoded.is_hdr) flags |= nn::proto::kVideoFlagHdr10;
+
+                const uint16_t max_shard_payload = nn::net::ComputeEffectiveVideoShardPayload(
+                    route_mtu, job.cfg.client_mtu, job.cfg.bitrate_kbps);
 
                 auto packetized = packetizer.Packetize(
                     job.frame_id,
@@ -620,12 +683,52 @@ private:
                     job.host_encode_10us,
                     max_shard_payload);
 
+                const uint32_t interval_us = packetized.pacing_interval_us;
+                // Anchor packet deadlines to pacing_origin so normal sends never drift, and re-anchor
+                // if OS scheduling or sendto stalls by >2ms so we never fire a catch-up burst.
+                const size_t batch_size = (interval_us >= 80u)
+                    ? std::clamp<size_t>((1600u + interval_us - 1u) / interval_us, 1u, 5u)
+                    : 1u;
+                const auto frame_start = std::chrono::steady_clock::now();
+                auto pacing_origin = frame_start;
+                if (interval_us > 0 && packetized.datagrams.size() > 1) {
+                    const uint64_t span_us = static_cast<uint64_t>(packetized.datagrams.size() - 1) * interval_us;
+                    inflight_send_end_us.store(NowMicros() + span_us, std::memory_order_relaxed);
+                } else {
+                    inflight_send_end_us.store(0, std::memory_order_relaxed);
+                }
+
                 for (size_t i = 0; i < packetized.datagrams.size() && sender_running.load(); ++i) {
+                    if (interval_us > 0 && i > 0 && (i % batch_size == 0)) {
+                        const auto target_offset =
+                            std::chrono::microseconds(static_cast<uint64_t>(i) * interval_us);
+                        const auto deadline = pacing_origin + target_offset;
+                        const auto now_tp = std::chrono::steady_clock::now();
+                        if (now_tp > deadline + std::chrono::milliseconds(2)) {
+                            pacing_origin = now_tp - target_offset;
+                            const uint64_t rem_pkts = packetized.datagrams.size() - 1 - i;
+                            inflight_send_end_us.store(NowMicros() + rem_pkts * interval_us,
+                                                       std::memory_order_relaxed);
+                        } else {
+                            deadline_waiter.WaitUntil(deadline, sender_running);
+                            if (!sender_running.load()) break;
+                        }
+                    }
                     server_.SendUdpToClient(packetized.datagrams[i].bytes.data(),
                                             packetized.datagrams[i].bytes.size());
-                    if (packetized.pacing_interval_us > 0 && i + 1 < packetized.datagrams.size()) {
-                        BusyWaitMicros(packetized.pacing_interval_us);
-                    }
+                }
+                inflight_send_end_us.store(0, std::memory_order_relaxed);
+
+                if (job.encoded.is_idr) {
+                    ++stat_idr_sent_;
+                    const double send_ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - frame_start).count();
+                    std::cout << "[Stream] IDR sent: frame_id=" << job.frame_id
+                              << " bytes=" << job.encoded.annexb_data.size()
+                              << " pkts=" << packetized.datagrams.size()
+                              << " interval_us=" << interval_us
+                              << " send_ms=" << send_ms
+                              << " queued_behind=" << queue_after_pop << "\n";
                 }
             }
             if (send_mmcss) AvRevertMmThreadCharacteristics(send_mmcss);
@@ -707,6 +810,9 @@ private:
                 std::cout << "[HostStats] acq_upd=" << stat_acq_updated_.exchange(0)
                           << " enc_ok=" << stat_enc_ok_.exchange(0)
                           << " enc_fail=" << stat_enc_fail_.exchange(0)
+                          << " q_drop=" << stat_queue_drop_.exchange(0)
+                          << " q_peak_ms=" << stat_queue_peak_ms_.exchange(0)
+                          << " idr_sent=" << stat_idr_sent_.exchange(0)
                           << " mouse_abs=" << stat_mouse_abs_.exchange(0)
                           << " mouse_btn=" << stat_mouse_btn_.exchange(0)
                           << " keys=" << stat_keys_.exchange(0) << "\n";
@@ -767,10 +873,50 @@ private:
 
             {
                 std::lock_guard<std::mutex> lk(send_mtx);
-                // Keep queue depth <= 2 so sender never builds latency backlog.
-                if (send_queue.size() >= 2 && !send_queue.front().encoded.is_idr) {
+                // High-bitrate LAN keeps strict <= 2 frame depth for ultra-low latency.
+                // Low-bitrate WAN/VPN (< 60 Mbps) accounts for BOTH the currently transmitting frame's
+                // remaining pacing time and queued frames, dropping the oldest non-IDR frame only when
+                // total estimated backlog exceeds 100ms (or hard cap of 6 frames).
+                const bool low_bitrate = (cfg.bitrate_kbps > 0 && cfg.bitrate_kbps < 60000u);
+                bool should_drop_oldest = false;
+                uint64_t total_est_ms = 0;
+                if (low_bitrate) {
+                    const uint64_t end_us = inflight_send_end_us.load(std::memory_order_relaxed);
+                    const uint64_t cur_us = NowMicros();
+                    const uint64_t inflight_rem_ms = (end_us > cur_us) ? ((end_us - cur_us) / 1000ULL) : 0ULL;
+
+                    uint64_t est_wire_bytes = 0;
+                    for (const auto& qj : send_queue) {
+                        const uint64_t overhead_pct = 108ULL + static_cast<uint64_t>(qj.cfg.fec_percent);
+                        est_wire_bytes += (qj.encoded.annexb_data.size() * overhead_pct) / 100ULL;
+                    }
+                    const uint64_t burst_kbps = std::clamp<uint64_t>(
+                        static_cast<uint64_t>(cfg.bitrate_kbps) * 3ULL / 2ULL,
+                        12000ULL,
+                        100000ULL);
+                    const uint64_t queued_ms = (est_wire_bytes * 8ULL) / burst_kbps;
+                    total_est_ms = inflight_rem_ms + queued_ms;
+
+                    const uint32_t peak_val = static_cast<uint32_t>(std::min<uint64_t>(total_est_ms, 99999ULL));
+                    uint32_t prev_peak = stat_queue_peak_ms_.load(std::memory_order_relaxed);
+                    while (peak_val > prev_peak &&
+                           !stat_queue_peak_ms_.compare_exchange_weak(prev_peak, peak_val, std::memory_order_relaxed)) {}
+
+                    if (!send_queue.empty() && !send_queue.front().encoded.is_idr) {
+                        should_drop_oldest = (total_est_ms > 100ULL || send_queue.size() >= 6);
+                    }
+                } else if (!send_queue.empty() && !send_queue.front().encoded.is_idr) {
+                    should_drop_oldest = (send_queue.size() >= 2);
+                }
+
+                if (should_drop_oldest) {
+                    const uint32_t dropped_fid = send_queue.front().frame_id;
+                    const size_t qdepth = send_queue.size();
                     send_queue.pop_front();
                     force_idr_ = true;
+                    ++stat_queue_drop_;
+                    std::cout << "[Stream] Send queue backlog drop: dropped_frame=" << dropped_fid
+                              << " queue_depth=" << qdepth << " est_ms=" << total_est_ms << " -> forcing IDR\n";
                 }
                 send_queue.push_back(SendJob{frame_id++, std::move(encoded), cfg, encode_10us});
             }
@@ -819,6 +965,9 @@ private:
     std::atomic<uint32_t> stat_acq_updated_{0};
     std::atomic<uint32_t> stat_enc_ok_{0};
     std::atomic<uint32_t> stat_enc_fail_{0};
+    std::atomic<uint32_t> stat_queue_drop_{0};
+    std::atomic<uint32_t> stat_queue_peak_ms_{0};
+    std::atomic<uint32_t> stat_idr_sent_{0};
     std::atomic<uint32_t> stat_mouse_abs_{0};
     std::atomic<uint32_t> stat_mouse_rel_{0};
     std::atomic<uint32_t> stat_mouse_btn_{0};

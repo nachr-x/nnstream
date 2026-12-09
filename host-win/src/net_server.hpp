@@ -21,7 +21,7 @@ struct ServerCallbacks {
     std::function<void(const nn::proto::StreamConfig&)> on_start_stream;
     std::function<void(bool force_restore_display)> on_stop_stream;
     std::function<void(const nn::proto::StreamConfig&)> on_update_config;
-    std::function<void()> on_request_idr;
+    std::function<void(const char* source)> on_request_idr;
     std::function<void(const nn::proto::MouseMoveAbsPacket&)> on_mouse_abs;
     std::function<void(const nn::proto::MouseMoveRelPacket&)> on_mouse_rel;
     std::function<void(const nn::proto::MouseButtonPacket&)> on_mouse_btn;

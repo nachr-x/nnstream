@@ -951,6 +951,7 @@ final class StreamSession: ObservableObject {
                 clientCore.recordDecodedFrameBytes(UInt(frameBytes), decodeMs: decodeMs, hostEncodeMs: hostEncodeMs)
             },
             onRequestIdr: {
+                ClientLogger.shared.warn("[Diag] IDR request: reason=decoder_error")
                 clientCore.requestIdr()
             }
         )
@@ -959,9 +960,14 @@ final class StreamSession: ObservableObject {
             self?.decoder?.decodeAnnexB(data, isIdr: isIdr, isHdr10: isHdr10, hostEncodeMs: hostEncodeMs)
         }
 
-        core.onAudioFrame = { [weak self] pcmData, _, _, format in
+        core.onAudioFrame = { [weak self] seq, timestampUs, pcmData, _, _, format, isRecovered in
             if format == 2 { // Lossless PCM16
-                self?.audioPlayer.enqueuePCM16(pcmData)
+                self?.audioPlayer.enqueuePCM16(
+                    pcmData,
+                    seq: seq,
+                    timestampUs: timestampUs,
+                    isRecovered: isRecovered
+                )
             }
         }
 
@@ -1009,6 +1015,10 @@ final class StreamSession: ObservableObject {
             sdrWhiteNits: Float(hostSdrWhiteNits),
             brightnessScale: Float(brightnessScale)
         )
+
+        core.onDiagnosticLog = { message in
+            ClientLogger.shared.warn(message)
+        }
 
         core.onDisconnected = { [weak self] reason in
             Task { @MainActor in

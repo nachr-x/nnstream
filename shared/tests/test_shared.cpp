@@ -247,9 +247,73 @@ void TestWholeFrameGapTriggersIdrGateAndRecovery() {
     NN_CHECK(!depacketizer.AwaitingIdr());
 }
 
+void TestAwaitingIdrDoesNotEvictInflightIdr() {
+    nn::net::VideoPacketizer packetizer;
+    nn::net::VideoDepacketizer depacketizer(/*max_inflight=*/2);
+
+    std::vector<uint8_t> f1(4000, 0x11);
+    std::vector<uint8_t> f3(4000, 0x33);
+    std::vector<uint8_t> idr5(6000, 0x55);
+    std::vector<uint8_t> p6(4000, 0x66);
+    std::vector<uint8_t> p7(4000, 0x77);
+    std::vector<uint8_t> p8(4000, 0x88);
+
+    auto pkt1 = packetizer.Packetize(1, f1.data(), f1.size(), 1000, nn::proto::kVideoFlagIdr,
+                                     nn::proto::CodecType::Hevc8Bit, 0, 20000, 30);
+    auto pkt3 = packetizer.Packetize(3, f3.data(), f3.size(), 67666, 0,
+                                     nn::proto::CodecType::Hevc8Bit, 0, 20000, 30);
+    auto pkt5 = packetizer.Packetize(5, idr5.data(), idr5.size(), 134333, nn::proto::kVideoFlagIdr,
+                                     nn::proto::CodecType::Hevc8Bit, 0, 20000, 30);
+    auto pkt6 = packetizer.Packetize(6, p6.data(), p6.size(), 167666, 0,
+                                     nn::proto::CodecType::Hevc8Bit, 0, 20000, 30);
+    auto pkt7 = packetizer.Packetize(7, p7.data(), p7.size(), 201000, 0,
+                                     nn::proto::CodecType::Hevc8Bit, 0, 20000, 30);
+    auto pkt8 = packetizer.Packetize(8, p8.data(), p8.size(), 234333, 0,
+                                     nn::proto::CodecType::Hevc8Bit, 0, 20000, 30);
+
+    // Deliver IDR 1, skip frame 2 -> frame 3 triggers awaiting_idr_.
+    nn::net::DepacketizerResult res;
+    for (const auto& dg : pkt1.datagrams) {
+        res = depacketizer.PushDatagram(dg.bytes.data(), dg.bytes.size());
+    }
+    NN_CHECK(res.frame_ready);
+    for (const auto& dg : pkt3.datagrams) {
+        res = depacketizer.PushDatagram(dg.bytes.data(), dg.bytes.size());
+    }
+    NN_CHECK(depacketizer.AwaitingIdr());
+    NN_CHECK(res.idr_reason == nn::net::IdrRequestReason::FrameGap);
+
+    // Deliver all shards of IDR 5 except its last shard.
+    NN_CHECK(pkt5.datagrams.size() >= 3);
+    for (size_t i = 0; i + 1 < pkt5.datagrams.size(); ++i) {
+        res = depacketizer.PushDatagram(pkt5.datagrams[i].bytes.data(), pkt5.datagrams[i].bytes.size());
+        NN_CHECK(!res.frame_ready);
+    }
+
+    // Deliver subsequent P-frames 6, 7, 8 (exceeds max_inflight=2); they must NOT evict in-flight IDR 5.
+    for (const auto* p : {&pkt6, &pkt7, &pkt8}) {
+        for (const auto& dg : p->datagrams) {
+            res = depacketizer.PushDatagram(dg.bytes.data(), dg.bytes.size());
+            NN_CHECK(!res.frame_ready);
+            NN_CHECK(res.request_idr);
+            NN_CHECK(res.idr_reason == nn::net::IdrRequestReason::AwaitingIdr);
+            NN_CHECK(!res.pruned_idr);
+        }
+    }
+
+    // Final shard of IDR 5 arrives late and completes recovery cleanly.
+    const auto& last_dg = pkt5.datagrams.back();
+    res = depacketizer.PushDatagram(last_dg.bytes.data(), last_dg.bytes.size());
+    NN_CHECK(res.frame_ready);
+    NN_CHECK(res.frame.frame_id == 5);
+    NN_CHECK(res.frame.data == idr5);
+    NN_CHECK(!depacketizer.AwaitingIdr());
+}
+
 void TestPacingWindowSmoothing() {
     nn::net::VideoPacketizer packetizer;
 
+    // High-bitrate LAN (200 Mbps @ 60fps): small frames blast immediately, large IDR spreads <= 50% budget.
     std::vector<uint8_t> small_payload(8 * 1024, 0xAA);
     auto small_pkt = packetizer.Packetize(1, small_payload.data(), small_payload.size(), 1000, 0,
                                           nn::proto::CodecType::Hevc8Bit, 10, 200000, 60);
@@ -262,12 +326,48 @@ void TestPacingWindowSmoothing() {
     NN_CHECK(large_pkt.datagrams.size() > 24);
     NN_CHECK(large_pkt.pacing_interval_us >= 11);
     NN_CHECK(large_pkt.pacing_interval_us * large_pkt.datagrams.size() <= 8333);
+
+    // Low-bitrate WAN/VPN (20 Mbps @ 30fps, 20% FEC, 1200B tunnel shard):
+    // 1) Normal 83KB P-frame paces cleanly at <= 31 Mbps wire rate within 1 frame budget (33.3ms).
+    std::vector<uint8_t> wan_frame(83 * 1024, 0xCC);
+    auto wan_pkt = packetizer.Packetize(3, wan_frame.data(), wan_frame.size(), 51000, 0,
+                                        nn::proto::CodecType::Hevc8Bit, 20, 20000, 30, 0, 1200);
+    NN_CHECK(wan_pkt.datagrams.size() > 60);
+    NN_CHECK(wan_pkt.pacing_interval_us >= 300);
+    const uint64_t total_send_us =
+        static_cast<uint64_t>(wan_pkt.pacing_interval_us) * (wan_pkt.datagrams.size() - 1);
+    NN_CHECK(total_send_us <= 33333ULL);
+    uint64_t total_wire_bytes = 0;
+    for (const auto& dg : wan_pkt.datagrams) {
+        total_wire_bytes += dg.bytes.size() + 60ULL;
+    }
+    const double effective_mbps = (static_cast<double>(total_wire_bytes) * 8.0) / static_cast<double>(total_send_us);
+    NN_CHECK(effective_mbps <= 31.5);
+
+    // 2) Large 196KB IDR or scene-cut P-frame stays strictly <= 31.5 Mbps wire rate (spread across <= 2.5x frame budget)
+    //    instead of spiking to 60-85 Mbps inside a single 25ms window.
+    std::vector<uint8_t> wan_big_idr(196 * 1024, 0xEE);
+    auto wan_idr_pkt = packetizer.Packetize(4, wan_big_idr.data(), wan_big_idr.size(), 84333, nn::proto::kVideoFlagIdr,
+                                            nn::proto::CodecType::Hevc8Bit, 20, 20000, 30, 0, 1200);
+    NN_CHECK(wan_idr_pkt.datagrams.size() >= 190);
+    NN_CHECK(wan_idr_pkt.pacing_interval_us >= 300);
+    const uint64_t idr_send_us =
+        static_cast<uint64_t>(wan_idr_pkt.pacing_interval_us) * (wan_idr_pkt.datagrams.size() - 1);
+    NN_CHECK(idr_send_us >= 55000ULL && idr_send_us <= 83333ULL);
+    uint64_t idr_wire_bytes = 0;
+    for (const auto& dg : wan_idr_pkt.datagrams) {
+        idr_wire_bytes += dg.bytes.size() + 60ULL;
+    }
+    const double idr_wire_mbps = (static_cast<double>(idr_wire_bytes) * 8.0) / static_cast<double>(idr_send_us);
+    NN_CHECK(idr_wire_mbps <= 31.5);
 }
 
 void TestRollingStats() {
     nn::stats::RollingStats stats;
     for (int i = 0; i < 120; ++i) {
-        stats.RecordFrame(1000000ULL + static_cast<uint64_t>(i) * 8333ULL, 208333, 2.5);
+        const uint64_t ts = 1000000ULL + static_cast<uint64_t>(i) * 8333ULL;
+        stats.RecordFrame(ts, 208333, 2.5);
+        stats.RecordUdpRxBytes(ts, 250000);
     }
     stats.RecordRtt(0.8);
     const uint64_t t0 = 1000000ULL + 119ULL * 8333ULL;
@@ -275,6 +375,7 @@ void TestRollingStats() {
     auto snap = stats.Snapshot(t0);
     NN_CHECK(snap.fps >= 119.0);
     NN_CHECK(snap.bitrate_mbps > 190.0 && snap.bitrate_mbps < 210.0);
+    NN_CHECK(snap.rx_bitrate_mbps > 230.0 && snap.rx_bitrate_mbps < 250.0);
     NN_CHECK(snap.avg_frame_interval_ms > 8.0 && snap.avg_frame_interval_ms < 8.6);
     NN_CHECK(snap.rtt_ms > 0.7 && snap.rtt_ms < 0.9);
     NN_CHECK(snap.packet_loss_percent > 2.49 && snap.packet_loss_percent < 2.51);
@@ -282,6 +383,7 @@ void TestRollingStats() {
     NN_CHECK(snap.dropped_frames == 1);
 
     auto expired_snap = stats.Snapshot(t0 + 2500000ULL);
+    NN_CHECK(expired_snap.rx_bitrate_mbps == 0.0);
     NN_CHECK(expired_snap.packet_loss_percent == 0.0);
     NN_CHECK(expired_snap.fec_recovered_stripes == 0);
     NN_CHECK(expired_snap.dropped_frames == 0);
@@ -293,6 +395,15 @@ void TestMtuAutoSizingAndCustomShardPayload() {
     NN_CHECK(nn::net::ComputeVideoShardPayloadForMtu(9000) == 1360);
     NN_CHECK(nn::net::ComputeVideoShardPayloadForMtu(1420) == 1340);
     NN_CHECK(nn::net::ComputeVideoShardPayloadForMtu(1280) == 1200);
+
+    // High-bitrate LAN keeps full 1360B shard payload unchanged.
+    NN_CHECK(nn::net::ComputeEffectiveVideoShardPayload(9000, 1500, 200000) == 1360);
+    NN_CHECK(nn::net::ComputeEffectiveVideoShardPayload(1500, 0, 200000) == 1360);
+    // Client-side VPN (e.g. macOS WireGuard utun 1420B) shrinks shard even at high bitrate.
+    NN_CHECK(nn::net::ComputeEffectiveVideoShardPayload(9000, 1420, 100000) == 1340);
+    // Low-bitrate WAN/VPN (<60Mbps) caps effective MTU at 1280B even behind router-hosted WireGuard (9000B/1500B NICs).
+    NN_CHECK(nn::net::ComputeEffectiveVideoShardPayload(9000, 1500, 20000) == 1200);
+    NN_CHECK(nn::net::ComputeEffectiveVideoShardPayload(9000, 0, 20000) == 1200);
 
     std::mt19937 rng(2026);
     std::vector<uint8_t> payload(64 * 1024 + 73);
@@ -338,6 +449,7 @@ int main() {
     Test4KFramePacketizeShuffleAndLossRecovery();
     TestLatestFrameWinsAndStaleEviction();
     TestWholeFrameGapTriggersIdrGateAndRecovery();
+    TestAwaitingIdrDoesNotEvictInflightIdr();
     TestPacingWindowSmoothing();
     TestRollingStats();
     TestMtuAutoSizingAndCustomShardPayload();

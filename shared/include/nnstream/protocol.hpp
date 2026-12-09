@@ -183,7 +183,7 @@ struct
     uint32_t bitrate_kbps = 200000;  // 200 Mbps default, configurable 10..300 Mbps
     uint8_t codec = static_cast<uint8_t>(CodecType::Hevc10BitHdr);
     uint8_t intra_refresh_frames = 30;
-    uint16_t reserved = 0;
+    uint16_t client_mtu = 0;         // Optional client outgoing interface MTU (0 = legacy/unknown)
     uint32_t flags = kConfigHdrEnabled | kConfigUseVirtualDisplay |
                      kConfigExclusiveVirtualDisplay | kConfigLocalCursorEnabled |
                      kConfigAudioEnabled | kConfigGamepadEnabled;

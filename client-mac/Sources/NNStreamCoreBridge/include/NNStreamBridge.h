@@ -22,6 +22,7 @@ typedef struct {
 typedef struct {
     double fps;
     double bitrateMbps;
+    double rxBitrateMbps;
     double avgFrameIntervalMs;
     double p95FrameIntervalMs;
     double rttMs;
@@ -71,10 +72,13 @@ typedef void (^NNGamepadRumbleHandler)(uint8_t controllerIndex,
                                        uint8_t largeMotor,
                                        uint8_t smallMotor);
 
-typedef void (^NNAudioFrameHandler)(NSData *pcmData,
+typedef void (^NNAudioFrameHandler)(uint32_t seq,
+                                    uint64_t timestampUs,
+                                    NSData *pcmData,
                                     uint16_t sampleRate,
                                     uint8_t channels,
-                                    uint8_t format);
+                                    uint8_t format,
+                                    BOOL isRecovered);
 
 typedef void (^NNDisplayColorInfoHandler)(uint16_t sdrWhiteNits,
                                           uint16_t maxLuminanceNits,
@@ -83,6 +87,7 @@ typedef void (^NNDisplayColorInfoHandler)(uint16_t sdrWhiteNits,
 typedef void (^NNClipboardTextHandler)(NSString *text);
 
 typedef void (^NNDisconnectHandler)(NSString *reason);
+typedef void (^NNDiagnosticLogHandler)(NSString *message);
 
 @interface NNStreamClientCore : NSObject
 
@@ -94,6 +99,7 @@ typedef void (^NNDisconnectHandler)(NSString *reason);
 @property (nonatomic, copy, nullable) NNDisplayColorInfoHandler onDisplayColorInfo;
 @property (nonatomic, copy, nullable) NNClipboardTextHandler onClipboardText;
 @property (nonatomic, copy, nullable) NNDisconnectHandler onDisconnected;
+@property (nonatomic, copy, nullable) NNDiagnosticLogHandler onDiagnosticLog;
 
 @property (nonatomic, readonly) BOOL isConnected;
 @property (nonatomic, readonly, copy) NSString *serverGpuName;

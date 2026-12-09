@@ -24,6 +24,14 @@ struct PacketizedFrame {
 // VPN/tunnel interfaces (e.g. WireGuard 1420, Tailscale 1280) automatically shrink to avoid IP fragmentation.
 uint16_t ComputeVideoShardPayloadForMtu(uint32_t interface_mtu);
 
+// Combines host outgoing interface MTU, optional client outgoing interface MTU, and target bitrate:
+// - High-bitrate LAN (>= 60 Mbps, both MTUs >= 1500): keeps full 1360B shard payload unchanged.
+// - Low-bitrate WAN/VPN (< 60 Mbps): caps effective MTU at 1280B (1200B shard -> 1264B IPv4+UDP)
+//   so router-hosted WireGuard / PPPoE / cellular tunnels NEVER fragment full-size video datagrams.
+uint16_t ComputeEffectiveVideoShardPayload(uint32_t host_route_mtu,
+                                           uint16_t client_mtu,
+                                           uint32_t target_bitrate_kbps);
+
 class VideoPacketizer {
 public:
     PacketizedFrame Packetize(uint32_t frame_id,
@@ -49,9 +57,18 @@ struct ReassembledFrame {
     std::vector<uint8_t> data;
 };
 
+enum class IdrRequestReason : uint8_t {
+    None = 0,
+    Prune = 1,       // Incomplete older frame evicted by sliding window or newer frame completion
+    FrameGap = 2,    // Whole frame_id gap detected with 0 packets arrived for skipped frame(s)
+    AwaitingIdr = 3, // Already gated waiting for IDR; incoming P-frame discarded
+};
+
 struct DepacketizerResult {
     bool frame_ready = false;
     bool request_idr = false;
+    bool pruned_idr = false;
+    IdrRequestReason idr_reason = IdrRequestReason::None;
     uint32_t dropped_frame_id = 0;
     uint32_t expected_data_shards = 0;
     uint32_t lost_data_shards = 0;
@@ -102,6 +119,7 @@ private:
 
     void PruneOlderThan(uint32_t min_frame_id,
                         bool& out_dropped,
+                        bool& out_pruned_idr,
                         uint32_t& out_dropped_id,
                         uint32_t& out_expected_shards,
                         uint32_t& out_lost_shards,
