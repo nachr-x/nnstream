@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import NNStreamCoreBridge
 import SwiftUI
 
@@ -18,7 +19,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pendingEnterFullScreenAfterExit = false
     private var isTerminatingApp = false
     private var justDismissedCloseSheet = false
-    private var isMenuPruneScheduled = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Prevent AppKit from auto-injecting Dictation / Emoji items into the trimmed Edit menu.
@@ -94,9 +94,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillUpdate(_ notification: Notification) {
-        guard let items = NSApp.mainMenu?.items else { return }
-        for (idx, item) in items.enumerated() {
-            if idx == 0 { continue }
+        guard let mainMenu = NSApp.mainMenu else { return }
+        for (idx, item) in mainMenu.items.enumerated() {
+            if idx == 0 || item.isHidden { continue }
             guard let sub = item.submenu else { continue }
             if isCustomStreamMenu(item: item, submenu: sub)
                 || isEditMenu(sub, item: item)
@@ -110,16 +110,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 pruneMainMenu()
                 return
             }
-        }
-    }
-
-    private func schedulePruneMainMenu() {
-        guard !isMenuPruneScheduled else { return }
-        isMenuPruneScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.isMenuPruneScheduled = false
-            self.pruneMainMenu()
         }
     }
 
@@ -165,15 +155,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menuAddObs = nc.addObserver(
             forName: NSMenu.didAddItemNotification,
             object: nil,
-            queue: .main
+            queue: nil
         ) { [weak self] note in
-            Task { @MainActor in
+            guard Thread.isMainThread else { return }
+            MainActor.assumeIsolated {
                 guard let self = self,
                       let menu = note.object as? NSMenu,
                       menu === NSApp.mainMenu else {
                     return
                 }
-                self.schedulePruneMainMenu()
+                let hiddenNames = self.hideUnwantedTopLevelMenus(in: menu)
+                if !hiddenNames.isEmpty {
+                    let visibleNames = menu.items.filter { !$0.isHidden }.map { item in
+                        let subTitle = item.submenu?.title ?? ""
+                        return subTitle.isEmpty ? item.title : subTitle
+                    }
+                    ClientLogger.shared.info(
+                        "Hidden top-level menus: hidden=[\(hiddenNames.joined(separator: ", "))], visible=[\(visibleNames.joined(separator: ", "))]"
+                    )
+                }
             }
         }
         appLifecycleObservers = [activeObs, resignObs, hideObs, unhideObs, menuAddObs]
@@ -310,46 +310,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Removes unused SwiftUI/AppKit default top-level menus (File, Format, View, Help) and trims
-    /// Edit / Window down to practical items while keeping Cmd+W routed through our close confirmation guard.
-    func pruneMainMenu() {
-        guard let mainMenu = NSApp.mainMenu else { return }
-
-        var toRemove: [NSMenuItem] = []
+    /// Hides unused SwiftUI/AppKit default top-level menus (File, Format, View, Help) in place
+    /// instead of removing them, so SwiftUI's menu reconciler does not repeatedly re-insert them.
+    @discardableResult
+    private func hideUnwantedTopLevelMenus(in mainMenu: NSMenu) -> [String] {
+        var hiddenNames: [String] = []
         for (idx, item) in mainMenu.items.enumerated() {
             // Always preserve index 0 (the nnStream application menu).
             if idx == 0 { continue }
             guard let sub = item.submenu else { continue }
 
-            // Preserve our custom Stream control menu intact.
-            if isCustomStreamMenu(item: item, submenu: sub) {
+            // Preserve our custom Stream control, Edit, and Window menus intact.
+            if isCustomStreamMenu(item: item, submenu: sub)
+                || isEditMenu(sub, item: item)
+                || isWindowMenu(sub, item: item) {
                 continue
             }
 
-            if isHelpMenu(sub, item: item) {
-                toRemove.append(item)
+            let isHelp = isHelpMenu(sub, item: item)
+            if isHelp {
                 NSApp.helpMenu = nil
-                continue
             }
 
-            if isFileMenu(sub, item: item) {
-                toRemove.append(item)
-                continue
+            if isHelp
+                || isFileMenu(sub, item: item)
+                || isFormatMenu(sub, item: item)
+                || isViewMenu(sub, item: item) {
+                if !item.isHidden {
+                    item.isHidden = true
+                    let subTitle = sub.title
+                    hiddenNames.append(subTitle.isEmpty ? item.title : subTitle)
+                }
             }
+        }
+        return hiddenNames
+    }
 
-            if isFormatMenu(sub, item: item) {
-                toRemove.append(item)
+    /// Hides unused SwiftUI/AppKit default top-level menus (File, Format, View, Help) and trims
+    /// Edit / Window down to practical items while keeping Cmd+W routed through our close confirmation guard.
+    func pruneMainMenu() {
+        guard let mainMenu = NSApp.mainMenu else { return }
+
+        let hiddenNames = hideUnwantedTopLevelMenus(in: mainMenu)
+
+        for (idx, item) in mainMenu.items.enumerated() {
+            if idx == 0 || item.isHidden { continue }
+            guard let sub = item.submenu else { continue }
+
+            if isCustomStreamMenu(item: item, submenu: sub) {
                 continue
             }
 
             if isEditMenu(sub, item: item) {
                 trimEditMenu(sub)
                 sub.delegate = self
-                continue
-            }
-
-            if isViewMenu(sub, item: item) {
-                toRemove.append(item)
                 continue
             }
 
@@ -360,20 +374,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        if !toRemove.isEmpty {
-            let removedNames = toRemove.map { item in
-                let subTitle = item.submenu?.title ?? ""
-                return subTitle.isEmpty ? item.title : subTitle
-            }
-            for item in toRemove {
-                mainMenu.removeItem(item)
-            }
-            let remainingNames = mainMenu.items.map { item in
+        if !hiddenNames.isEmpty {
+            let visibleNames = mainMenu.items.filter { !$0.isHidden }.map { item in
                 let subTitle = item.submenu?.title ?? ""
                 return subTitle.isEmpty ? item.title : subTitle
             }
             ClientLogger.shared.info(
-                "Pruned top-level menus: removed=[\(removedNames.joined(separator: ", "))], remaining=[\(remainingNames.joined(separator: ", "))]"
+                "Hidden top-level menus: hidden=[\(hiddenNames.joined(separator: ", "))], visible=[\(visibleNames.joined(separator: ", "))]"
             )
         }
 
@@ -903,13 +910,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
+/// Narrow menu-bar state mirror so high-frequency StreamSession updates (1 Hz stats, presence polls)
+/// do not invalidate NNStreamApp.body or trigger SwiftUI .commands / NSMenu reconciliation.
+@MainActor
+final class MenuCommandState: ObservableObject {
+    @Published private(set) var appLanguage: AppLanguage
+    @Published private(set) var isConnected: Bool
+    @Published private(set) var isFullScreen: Bool
+    @Published private(set) var relativeMouseActive: Bool
+    @Published private(set) var showStatsHud: Bool
+    @Published private(set) var clipboardSyncEnabled: Bool
+    @Published private(set) var hostSupportsClipboardText: Bool
+    @Published private(set) var muteHostAudio: Bool
+    @Published private(set) var hostHasVirtualAudio: Bool
+    @Published private(set) var autoFullScreenOnConnect: Bool
+
+    let session: StreamSession
+    private var cancellables: Set<AnyCancellable> = []
+
+    convenience init() {
+        self.init(session: StreamSession())
+    }
+
+    init(session: StreamSession) {
+        self.session = session
+        self.appLanguage = session.appLanguage
+        self.isConnected = session.isConnected
+        self.isFullScreen = session.isFullScreen
+        self.relativeMouseActive = session.relativeMouseActive
+        self.showStatsHud = session.showStatsHud
+        self.clipboardSyncEnabled = session.clipboardSyncEnabled
+        self.hostSupportsClipboardText = session.hostSupportsClipboardText
+        self.muteHostAudio = session.muteHostAudio
+        self.hostHasVirtualAudio = session.hostHasVirtualAudio
+        self.autoFullScreenOnConnect = session.autoFullScreenOnConnect
+
+        session.$appLanguage.removeDuplicates().dropFirst()
+            .sink { [weak self] in self?.appLanguage = $0 }.store(in: &cancellables)
+        session.$isConnected.removeDuplicates().dropFirst()
+            .sink { [weak self] in self?.isConnected = $0 }.store(in: &cancellables)
+        session.$isFullScreen.removeDuplicates().dropFirst()
+            .sink { [weak self] in self?.isFullScreen = $0 }.store(in: &cancellables)
+        session.$relativeMouseActive.removeDuplicates().dropFirst()
+            .sink { [weak self] in self?.relativeMouseActive = $0 }.store(in: &cancellables)
+        session.$showStatsHud.removeDuplicates().dropFirst()
+            .sink { [weak self] in self?.showStatsHud = $0 }.store(in: &cancellables)
+        session.$clipboardSyncEnabled.removeDuplicates().dropFirst()
+            .sink { [weak self] in self?.clipboardSyncEnabled = $0 }.store(in: &cancellables)
+        session.$hostSupportsClipboardText.removeDuplicates().dropFirst()
+            .sink { [weak self] in self?.hostSupportsClipboardText = $0 }.store(in: &cancellables)
+        session.$muteHostAudio.removeDuplicates().dropFirst()
+            .sink { [weak self] in self?.muteHostAudio = $0 }.store(in: &cancellables)
+        session.$hostHasVirtualAudio.removeDuplicates().dropFirst()
+            .sink { [weak self] in self?.hostHasVirtualAudio = $0 }.store(in: &cancellables)
+        session.$autoFullScreenOnConnect.removeDuplicates().dropFirst()
+            .sink { [weak self] in self?.autoFullScreenOnConnect = $0 }.store(in: &cancellables)
+    }
+
+    var l10n: L10n { L10n(isChinese: appLanguage.isChinese) }
+}
+
 @main
 struct NNStreamApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var session = StreamSession()
+    @StateObject private var menuState = MenuCommandState()
 
     var body: some Scene {
-        let l10n = session.l10n
+        let session = menuState.session
+        let l10n = menuState.l10n
         WindowGroup("nnStream") {
             ContentView(session: session, appDelegate: appDelegate)
                 .frame(minWidth: 960, minHeight: 620)
@@ -934,11 +1002,11 @@ struct NNStreamApp: App {
             CommandGroup(replacing: .help) {}
 
             CommandMenu(l10n.menuStreamControl) {
-                Button(session.relativeMouseActive ? l10n.menuExitMouseLock : l10n.menuEnterMouseLock) {
+                Button(menuState.relativeMouseActive ? l10n.menuExitMouseLock : l10n.menuEnterMouseLock) {
                     session.metalView.setRelativeMouseMode(!session.relativeMouseActive)
                 }
                 .keyboardShortcut("g", modifiers: [.command, .option])
-                .disabled(!session.isConnected)
+                .disabled(!menuState.isConnected)
 
                 Button(l10n.menuShowStats) {
                     if session.showStatsHud {
@@ -948,21 +1016,21 @@ struct NNStreamApp: App {
                     }
                 }
                 .keyboardShortcut("i", modifiers: [.command, .option])
-                .disabled(!session.isConnected)
+                .disabled(!menuState.isConnected)
 
                 Button(l10n.menuRequestIdr) {
                     session.core.requestIdr()
                 }
                 .keyboardShortcut("r", modifiers: [.command, .option])
-                .disabled(!session.isConnected)
+                .disabled(!menuState.isConnected)
 
                 Button(l10n.menuDisconnect) {
                     session.disconnect()
                 }
                 .keyboardShortcut("e", modifiers: [.command, .option])
-                .disabled(!session.isConnected)
+                .disabled(!menuState.isConnected)
 
-                Button(session.isFullScreen ? l10n.menuExitFullScreen : l10n.menuEnterFullScreen) {
+                Button(menuState.isFullScreen ? l10n.menuExitFullScreen : l10n.menuEnterFullScreen) {
                     appDelegate.toggleFullScreen()
                 }
                 .keyboardShortcut("f", modifiers: [.control, .command])
@@ -970,7 +1038,7 @@ struct NNStreamApp: App {
                 Toggle(
                     l10n.menuShowHud,
                     isOn: Binding(
-                        get: { session.showStatsHud },
+                        get: { menuState.showStatsHud },
                         set: { enabled in
                             session.showStatsHud = enabled
                             if !enabled {
@@ -984,22 +1052,28 @@ struct NNStreamApp: App {
                 Toggle(
                     l10n.menuClipboardSync,
                     isOn: Binding(
-                        get: { session.isConnected ? (session.clipboardSyncEnabled && session.hostSupportsClipboardText) : session.clipboardSyncEnabled },
+                        get: { menuState.isConnected ? (menuState.clipboardSyncEnabled && menuState.hostSupportsClipboardText) : menuState.clipboardSyncEnabled },
                         set: { session.setClipboardSyncEnabledLive($0) }
                     )
                 )
-                .disabled(session.isConnected && !session.hostSupportsClipboardText)
+                .disabled(menuState.isConnected && !menuState.hostSupportsClipboardText)
 
                 Toggle(
                     l10n.menuMuteHostAudio,
                     isOn: Binding(
-                        get: { session.isConnected ? (session.muteHostAudio && session.hostHasVirtualAudio) : session.muteHostAudio },
+                        get: { menuState.isConnected ? (menuState.muteHostAudio && menuState.hostHasVirtualAudio) : menuState.muteHostAudio },
                         set: { session.setMuteHostAudioLive($0) }
                     )
                 )
-                .disabled(session.isConnected && !session.hostHasVirtualAudio)
+                .disabled(menuState.isConnected && !menuState.hostHasVirtualAudio)
 
-                Toggle(l10n.menuAutoFullScreen, isOn: $session.autoFullScreenOnConnect)
+                Toggle(
+                    l10n.menuAutoFullScreen,
+                    isOn: Binding(
+                        get: { menuState.autoFullScreenOnConnect },
+                        set: { session.autoFullScreenOnConnect = $0 }
+                    )
+                )
 
                 Divider()
 
