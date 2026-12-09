@@ -26,8 +26,10 @@ final class AudioPlayer {
     private let slotCount = 64
     private let slotMask: UInt32 = 63
 
-    // Adaptive target buffer bounds in 5ms slots: 15ms (LAN) .. 85ms (high jitter WAN/cellular).
-    private let minTargetSlots = 3
+    // Adaptive target buffer bounds in 5ms slots:
+    // 15ms (wired LAN) / 35ms (Bluetooth e.g. AirPods) .. 85ms (high jitter WAN/cellular).
+    private let wiredMinTargetSlots = 3
+    private let bluetoothMinTargetSlots = 7
     private let maxTargetSlots = 17
     private let maxExtraHeadroomSlots = 8 // Allow +40ms above target before gentle catch-up
     private let maxConsecutivePlcSlots = 3 // 15ms smooth fade to silence before re-buffering
@@ -74,6 +76,7 @@ final class AudioPlayer {
     private var hasSeqSync = false
     private var playSeq: UInt32 = 0
     private var highestReceivedSeq: UInt32 = 0
+    private var activeMinTargetSlots = 3
     private var targetSlots = 3
     private var currentBlockValid = false
     private var slotByteOffset = 0
@@ -230,6 +233,8 @@ final class AudioPlayer {
         let devName = queryDeviceName(deviceID)
         let devRate = queryDeviceSampleRate(deviceID)
         let devChannels = queryDeviceOutputChannelCount(deviceID)
+        let devIsBluetooth = queryDeviceIsBluetooth(deviceID)
+        let floorSlots = devIsBluetooth ? bluetoothMinTargetSlots : wiredMinTargetSlots
 
         var desc = AudioComponentDescription(
             componentType: kAudioUnitType_Output,
@@ -305,6 +310,8 @@ final class AudioPlayer {
         }
 
         os_unfair_lock_lock(&lock)
+        activeMinTargetSlots = floorSlots
+        targetSlots = preserveTargetSlots ? max(floorSlots, targetSlots) : floorSlots
         audioUnit = au
         running = true
         os_unfair_lock_unlock(&lock)
@@ -314,7 +321,7 @@ final class AudioPlayer {
         activeDeviceSampleRate = devRate
         activeDeviceOutputChannels = devChannels
         ClientLogger.shared.info(
-            "Audio output active (\(reason)): device='\(devName)' id=\(deviceID) rate=\(Int(devRate))Hz outCh=\(devChannels)"
+            "Audio output active (\(reason)): device='\(devName)' id=\(deviceID) rate=\(Int(devRate))Hz outCh=\(devChannels) bt=\(devIsBluetooth) minBuf=\(floorSlots * 5)ms"
         )
     }
 
@@ -585,16 +592,40 @@ final class AudioPlayer {
         return totalChannels
     }
 
+    private func queryDeviceIsBluetooth(_ deviceID: AudioDeviceID) -> Bool {
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &transport)
+        guard status == noErr else { return false }
+        return transport == kAudioDeviceTransportTypeBluetooth ||
+               transport == kAudioDeviceTransportTypeBluetoothLE
+    }
+
     /// Enqueues a single 5ms stereo PCM16 packet from the UDP receiver thread.
     /// `isRecovered` suppresses jitter stats for FEC-recovered packets whose arrival is inherently delayed.
     func enqueuePCM16(_ data: Data, seq: UInt32, timestampUs: UInt64, isRecovered: Bool = false) {
         guard data.count == slotBytes else { return }
 
+        os_unfair_lock_lock(&lock)
+        let currentMinSlots = activeMinTargetSlots
+        let isRunningNow = running
+        os_unfair_lock_unlock(&lock)
+        guard isRunningNow else { return }
+
         // Update jitter estimator outside the audio lock (single-producer UDP thread).
         var updatedTargetSlots: Int? = nil
         if !isRecovered && timestampUs > 0 {
             let recvUs = DispatchTime.now().uptimeNanoseconds / 1000
-            updatedTargetSlots = updateJitterEstimator(sendUs: timestampUs, recvUs: recvUs)
+            updatedTargetSlots = updateJitterEstimator(
+                sendUs: timestampUs,
+                recvUs: recvUs,
+                minSlots: currentMinSlots
+            )
         }
 
         os_unfair_lock_lock(&lock)
@@ -603,7 +634,7 @@ final class AudioPlayer {
         guard running else { return }
 
         if let newTarget = updatedTargetSlots {
-            targetSlots = newTarget
+            targetSlots = max(activeMinTargetSlots, newTarget)
         }
 
         if !hasSeqSync {
@@ -665,13 +696,13 @@ final class AudioPlayer {
         prevRelTransitUs = 0
         ewmaJitterMs = 0.0
         p95PeakJitterMs = 0.0
-        smoothedTargetDelayMs = Double(minTargetSlots * 5)
+        smoothedTargetDelayMs = Double(wiredMinTargetSlots * 5)
         transitWindowPos = 0
         transitWindowCount = 0
         packetsSinceJitterUpdate = 0
     }
 
-    private func updateJitterEstimator(sendUs: UInt64, recvUs: UInt64) -> Int? {
+    private func updateJitterEstimator(sendUs: UInt64, recvUs: UInt64, minSlots: Int) -> Int? {
         if !hasJitterBaseline {
             baseSendUs = sendUs
             baseRecvUs = recvUs
@@ -736,11 +767,11 @@ final class AudioPlayer {
         }
 
         let jitterMarginMs = max(2.5 * ewmaJitterMs, p95PeakJitterMs)
-        let minDelayMs = Double(minTargetSlots * 5)
+        let minDelayMs = Double(minSlots * 5)
         let maxDelayMs = Double(maxTargetSlots * 5)
         let rawTargetMs = min(maxDelayMs, max(minDelayMs, minDelayMs + jitterMarginMs))
 
-        // Fast attack on jitter spikes, gentle decay (~5ms/s = 0.5ms per 100ms tick) when network calms.
+        // Fast attack on jitter spikes (or Bluetooth floor raise), gentle decay (~5ms/s) when calmer.
         if rawTargetMs >= smoothedTargetDelayMs {
             smoothedTargetDelayMs = rawTargetMs
         } else {
@@ -748,7 +779,7 @@ final class AudioPlayer {
         }
 
         let slots = Int((smoothedTargetDelayMs / 5.0).rounded())
-        return max(minTargetSlots, min(maxTargetSlots, slots))
+        return max(minSlots, min(maxTargetSlots, slots))
     }
 
     // MARK: - Playback State Machine & CoreAudio Render Callback
@@ -759,8 +790,10 @@ final class AudioPlayer {
         hasSeqSync = false
         playSeq = 0
         highestReceivedSeq = 0
-        if !preserveTargetSlots {
-            targetSlots = minTargetSlots
+        if preserveTargetSlots {
+            targetSlots = max(activeMinTargetSlots, targetSlots)
+        } else {
+            targetSlots = activeMinTargetSlots
         }
         currentBlockValid = false
         slotByteOffset = 0

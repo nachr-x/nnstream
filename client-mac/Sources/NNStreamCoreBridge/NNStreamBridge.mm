@@ -691,6 +691,9 @@ static NSString *LocText(NSString *zh, NSString *en) {
                     const uint64_t stallStartUs = strong->_idrStallStartUs.exchange(0);
                     const uint32_t attempts = strong->_consecutiveIdrRequests.exchange(0);
                     if (stallStartUs > 0 && pktNowUs >= stallStartUs) {
+                        // Reset IDR cooldown after clean recovery so any subsequent genuine loss
+                        // can request an IDR immediately instead of stalling for 200ms+.
+                        strong->_lastIdrFeedbackUs.store(0);
                         if (NNDiagnosticLogHandler diag = strong.onDiagnosticLog) {
                             const double recoverMs = static_cast<double>(pktNowUs - stallStartUs) / 1000.0;
                             const BOOL isIdrFrame = (res.frame.frame_flags & nn::proto::kVideoFlagIdr) != 0;

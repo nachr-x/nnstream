@@ -154,9 +154,9 @@ PacketizedFrame VideoPacketizer::Packetize(uint32_t frame_id,
 
     // Smooth UDP pacing:
     // - High-bitrate LAN (>= 60 Mbps): small frames (<= 24 packets) blast immediately; larger frames
-    //   honor the ~2.5x target wire-rate cap (100..650 Mbps, including ~42B Eth/IP/UDP overhead) with
-    //   a 1.5x frame-budget upper window so 5K@120Hz 600-700KB frames never spike to 1.6+ Gbps and
-    //   overflow switch / NIC RX FIFOs, while normal 4K/5K frames still finish well within 1 frame.
+    //   pace at ~3x target wire rate (100..900 Mbps, including ~42B Eth/IP/UDP overhead) with a strict
+    //   80% frame-budget hard cap so 4K/5K@120Hz 600-750KB frames avoid 1.6+ Gbps micro-bursts AND
+    //   still finish cleanly within 1 frame budget (<= 6.6ms @ 120Hz) without backing up the send queue.
     // - Low-bitrate WAN/VPN (< 60 Mbps): start smoothing above 8 packets and strictly honor the ~1.5x
     //   target wire-rate cap (including ~60B IP/UDP/WireGuard header overhead) for ALL frames (including
     //   large scene-cut P-frames and 150-200KB IDRs), allowing multi-frame spread up to 2.5x frame budget
@@ -186,12 +186,12 @@ PacketizedFrame VideoPacketizer::Packetize(uint32_t frame_id,
                 std::max<uint64_t>(1ULL, (avg_wire_bits * 1000ULL) / burst_kbps));
             out.pacing_interval_us = std::min(by_max_window, target_burst_us);
         } else {
-            const uint32_t max_window_us = (frame_budget_us * 150u) / 100u; // Hard cap: 1.5x frame budget
+            const uint32_t max_window_us = (frame_budget_us * 80u) / 100u; // Hard cap: 80% frame budget
             const uint32_t by_window = max_window_us / static_cast<uint32_t>(out.datagrams.size());
             const uint64_t burst_kbps = std::clamp<uint64_t>(
-                static_cast<uint64_t>(target_bitrate_kbps) * 5ULL / 2ULL,
+                static_cast<uint64_t>(target_bitrate_kbps) * 3ULL,
                 100000ULL,
-                650000ULL);
+                900000ULL);
             uint64_t total_wire_bytes = 0;
             for (const auto& dg : out.datagrams) {
                 total_wire_bytes += dg.bytes.size() + kLanWireOverheadBytesPerPacket;

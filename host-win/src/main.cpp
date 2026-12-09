@@ -303,8 +303,9 @@ private:
     void RequestIdrFromClient(const char* source) {
         const uint64_t now_us = NowMicros();
         uint64_t prev_us = last_idr_request_us_.load();
-        // 300ms guard ensures paired UDP+TCP IDR feedback never triggers back-to-back IDR storms on jittery links.
-        if (now_us < prev_us + 300000ULL) {
+        // 80ms guard deduplicates paired UDP+TCP IDR feedback (<2ms apart) without swallowing
+        // genuine new loss requests right after a fast LAN recovery.
+        if (now_us < prev_us + 80000ULL) {
             return;
         }
         if (last_idr_request_us_.compare_exchange_strong(prev_us, now_us)) {
@@ -875,10 +876,10 @@ private:
                 std::lock_guard<std::mutex> lk(send_mtx);
                 // High-bitrate LAN keeps strict <= 2 frame depth for ultra-low latency.
                 // Low-bitrate WAN/VPN (< 60 Mbps) accounts for BOTH the currently transmitting frame's
-                // remaining pacing time and queued frames, dropping the oldest non-IDR frame only when
-                // total estimated backlog exceeds 100ms (or hard cap of 6 frames).
+                // remaining pacing time and queued frames, dropping stale frames only when total
+                // estimated backlog exceeds 100ms (or hard cap of 6 frames).
                 const bool low_bitrate = (cfg.bitrate_kbps > 0 && cfg.bitrate_kbps < 60000u);
-                bool should_drop_oldest = false;
+                bool backlog_exceeded = false;
                 uint64_t total_est_ms = 0;
                 if (low_bitrate) {
                     const uint64_t end_us = inflight_send_end_us.load(std::memory_order_relaxed);
@@ -902,21 +903,48 @@ private:
                     while (peak_val > prev_peak &&
                            !stat_queue_peak_ms_.compare_exchange_weak(prev_peak, peak_val, std::memory_order_relaxed)) {}
 
-                    if (!send_queue.empty() && !send_queue.front().encoded.is_idr) {
-                        should_drop_oldest = (total_est_ms > 100ULL || send_queue.size() >= 6);
-                    }
-                } else if (!send_queue.empty() && !send_queue.front().encoded.is_idr) {
-                    should_drop_oldest = (send_queue.size() >= 3);
+                    backlog_exceeded = (!send_queue.empty() && (total_est_ms > 100ULL || send_queue.size() >= 6));
+                } else {
+                    backlog_exceeded = (send_queue.size() >= 3);
                 }
 
-                if (should_drop_oldest) {
-                    const uint32_t dropped_fid = send_queue.front().frame_id;
-                    const size_t qdepth = send_queue.size();
-                    send_queue.pop_front();
-                    force_idr_ = true;
-                    ++stat_queue_drop_;
-                    std::cout << "[Stream] Send queue backlog drop: dropped_frame=" << dropped_fid
-                              << " queue_depth=" << qdepth << " est_ms=" << total_est_ms << " -> forcing IDR\n";
+                // If the newly encoded frame is already an IDR and the queue is backed up, flush all
+                // obsolete queued frames immediately (the client will jump cleanly to this fresh IDR).
+                // Otherwise flush stale queued frames in one shot and request at most ONE IDR (never
+                // chain-triggering back-to-back IDRs when an IDR is already queued).
+                if (backlog_exceeded) {
+                    const size_t qdepth_before = send_queue.size();
+                    const uint32_t first_dropped_fid = send_queue.front().frame_id;
+                    size_t dropped_count = 0;
+                    if (encoded.is_idr) {
+                        dropped_count = send_queue.size();
+                        send_queue.clear();
+                    } else {
+                        while (!send_queue.empty() && !send_queue.front().encoded.is_idr) {
+                            send_queue.pop_front();
+                            ++dropped_count;
+                        }
+                    }
+                    if (dropped_count > 0) {
+                        bool has_idr_pending = encoded.is_idr;
+                        if (!has_idr_pending) {
+                            for (const auto& qj : send_queue) {
+                                if (qj.encoded.is_idr) {
+                                    has_idr_pending = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!has_idr_pending) {
+                            force_idr_ = true;
+                        }
+                        stat_queue_drop_.fetch_add(static_cast<uint32_t>(dropped_count));
+                        std::cout << "[Stream] Send queue backlog drop: dropped_from=" << first_dropped_fid
+                                  << " count=" << dropped_count
+                                  << " queue_depth=" << qdepth_before
+                                  << " est_ms=" << total_est_ms
+                                  << (has_idr_pending ? " (IDR already pending)\n" : " -> forcing IDR\n");
+                    }
                 }
                 send_queue.push_back(SendJob{frame_id++, std::move(encoded), cfg, encode_10us});
             }
