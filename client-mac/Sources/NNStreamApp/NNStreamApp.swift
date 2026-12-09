@@ -1355,11 +1355,17 @@ struct ContentView: View {
                                         .frame(maxWidth: .infinity)
                                         .disabled(session.isConnecting || session.isWakingSelectedDevice)
                                         .onSubmit {
-                                            session.connect()
+                                            appDelegate.clearTextFocus()
+                                            DispatchQueue.main.async {
+                                                session.connect()
+                                            }
                                         }
 
                                     Button(session.isConnecting ? l10n.connectingButton : l10n.connectButton) {
-                                        session.connect()
+                                        appDelegate.clearTextFocus()
+                                        DispatchQueue.main.async {
+                                            session.connect()
+                                        }
                                     }
                                     .buttonStyle(.borderedProminent)
                                     .controlSize(.large)

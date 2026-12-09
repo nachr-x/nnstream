@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cwctype>
 #include <iostream>
+#include <set>
+#include <tuple>
 
 #include <setupapi.h>
 #include <winioctl.h>
@@ -96,6 +98,79 @@ std::wstring QuerySourceGdiName(const DISPLAYCONFIG_PATH_INFO& path) {
         return L"";
     }
     return source_name.viewGdiDeviceName;
+}
+
+bool HasSupportedDisplayMode(const std::wstring& gdi_device,
+                             uint32_t width,
+                             uint32_t height,
+                             uint32_t req_fps) {
+    if (gdi_device.empty() || width == 0 || height == 0) {
+        return false;
+    }
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    for (DWORD i = 0; EnumDisplaySettingsW(gdi_device.c_str(), i, &mode); ++i) {
+        if (mode.dmPelsWidth != width || mode.dmPelsHeight != height) continue;
+        if (mode.dmBitsPerPel != 0 && mode.dmBitsPerPel < 32) continue;
+        if (mode.dmDisplayFrequency == 0) continue;
+        if (req_fps == 0 || mode.dmDisplayFrequency == req_fps) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::wstring BuildZakoSetModesCommand(uint32_t target_w, uint32_t target_h, uint32_t target_fps) {
+    // ZakoVDD SETMODES format: "SETMODES WxHxR,WxHxR,..." (index 0 = preferred mode, <= 96 modes, <= 2048 wchar_t).
+    constexpr size_t kMaxModes = 96;
+    constexpr size_t kMaxChars = 1800;
+
+    std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> modes;
+    std::set<std::tuple<uint32_t, uint32_t, uint32_t>> seen;
+    auto push_mode = [&](uint32_t w, uint32_t h, uint32_t fps) {
+        if (w == 0 || h == 0 || fps == 0 || modes.size() >= kMaxModes) return;
+        auto key = std::make_tuple(w, h, fps);
+        if (seen.insert(key).second) {
+            modes.push_back(key);
+        }
+    };
+
+    const uint32_t effective_fps = target_fps > 0 ? target_fps : 60u;
+    if (target_w > 0 && target_h > 0) {
+        push_mode(target_w, target_h, effective_fps);
+        for (uint32_t hz : {30u, 60u, 90u, 120u, 144u}) {
+            push_mode(target_w, target_h, hz);
+        }
+    }
+
+    const std::pair<uint32_t, uint32_t> standard_res[] = {
+        {1920u, 1080u},
+        {2560u, 1440u},
+        {3840u, 2160u},
+        {5120u, 2880u},
+        {1366u, 768u},
+        {800u, 600u},
+    };
+    for (const auto& [w, h] : standard_res) {
+        for (uint32_t hz : {30u, 60u, 90u, 120u, 144u, 165u, 240u}) {
+            push_mode(w, h, hz);
+        }
+    }
+
+    std::wstring cmd = L"SETMODES ";
+    bool first = true;
+    for (const auto& [w, h, hz] : modes) {
+        std::wstring token = std::to_wstring(w) + L"x" + std::to_wstring(h) + L"x" + std::to_wstring(hz);
+        if (cmd.size() + token.size() + 2 > kMaxChars) {
+            break;
+        }
+        if (!first) {
+            cmd.push_back(L',');
+        }
+        cmd += token;
+        first = false;
+    }
+    return cmd;
 }
 
 uint32_t SelectBestSupportedRefreshHz(const std::wstring& gdi_device,
@@ -206,7 +281,9 @@ bool DisplayManager::SendZakoVddCommand(const std::wstring& cmd) const {
                               nullptr);
     const DWORD err = ok ? 0 : GetLastError();
     CloseHandle(h);
-    std::cout << "[DisplayManager] ZakoVDD IOCTL '" << WideToUtf8(cmd) << "' -> "
+    const std::string cmd_utf8 = WideToUtf8(cmd);
+    const std::string log_cmd = cmd_utf8.size() > 72 ? (cmd_utf8.substr(0, 72) + "...") : cmd_utf8;
+    std::cout << "[DisplayManager] ZakoVDD IOCTL '" << log_cmd << "' -> "
               << (ok ? "OK" : ("FAIL err=" + std::to_string(err))) << "\n";
     return ok != FALSE;
 }
@@ -426,6 +503,22 @@ bool DisplayManager::EnsureExclusiveVirtualDisplayActive(const DisplayModeReques
 bool DisplayManager::ApplyStreamDisplayLocked(const DisplayModeRequest& req,
                                             bool is_reassert,
                                             std::string& out_error) {
+    // Align custom dimensions down to even numbers for 4:2:0 (NV12 / P010) hardware encoders.
+    uint32_t target_w = req.width;
+    uint32_t target_h = req.height;
+    if (target_w > 0 && (target_w & 1u) != 0) {
+        target_w -= 1u;
+    }
+    if (target_h > 0 && (target_h & 1u) != 0) {
+        target_h -= 1u;
+    }
+    if ((target_w != req.width || target_h != req.height) && req.width > 0 && req.height > 0) {
+        std::cout << "[DisplayManager] Aligned odd requested resolution " << req.width << "x" << req.height
+                  << " -> " << target_w << "x" << target_h << " for 4:2:0/P010 hardware encoding.\n";
+    }
+    const uint32_t target_fps = req.fps;
+    bool sent_zako_setmodes = false;
+
     // Fast path: if the virtual display is already kept warm as the sole (0,0) primary display,
     // reuse it directly with ZERO CREATEMONITOR and ZERO SetDisplayConfig topology churn!
     // This avoids Windows 11 Explorer auto-hide taskbar AppBar race conditions and cuts reconnect time to <200ms.
@@ -433,13 +526,26 @@ bool DisplayManager::ApplyStreamDisplayLocked(const DisplayModeRequest& req,
         std::wstring warm_gdi;
         std::string warm_name;
         if (IsVirtualDisplaySolePrimary(warm_gdi, warm_name)) {
-            active_primary_device_ = warm_gdi;
-            std::cout << "[DisplayManager] Reusing warm virtual display '" << warm_name
-                      << "' (" << WideToUtf8(warm_gdi) << ") - zero topology switch!\n";
+            if (target_w > 0 && target_h > 0 &&
+                !HasSupportedDisplayMode(warm_gdi, target_w, target_h, target_fps) &&
+                HasZakoVddInterface()) {
+                std::cout << "[DisplayManager] Warm virtual display lacks " << target_w << "x" << target_h << "@"
+                          << target_fps << "Hz; updating ZakoVDD live modes via SETMODES...\n";
+                if (SendZakoVddCommand(BuildZakoSetModesCommand(target_w, target_h, target_fps))) {
+                    sent_zako_setmodes = true;
+                    Sleep(700);
+                }
+            }
 
-            TrySetHdrOnPrimary(req.enable_hdr);
-            ApplyBestDisplayModeInMemory(active_primary_device_, req.width, req.height, req.fps, "warm reuse");
-            return true;
+            if (IsVirtualDisplaySolePrimary(warm_gdi, warm_name)) {
+                active_primary_device_ = warm_gdi;
+                std::cout << "[DisplayManager] Reusing warm virtual display '" << warm_name
+                          << "' (" << WideToUtf8(warm_gdi) << ") - zero topology switch!\n";
+
+                TrySetHdrOnPrimary(req.enable_hdr);
+                ApplyBestDisplayModeInMemory(active_primary_device_, target_w, target_h, target_fps, "warm reuse");
+                return true;
+            }
         }
     }
 
@@ -451,20 +557,31 @@ bool DisplayManager::ApplyStreamDisplayLocked(const DisplayModeRequest& req,
     // Wait a full 900ms after CREATEMONITOR so Windows PnP & Explorer finish the transient arrival
     // before we switch topology exclusively (prevents Explorer auto-hide taskbar AppBar race).
     bool created_here = false;
-    if (!is_reassert && req.exclusive_virtual_display && HasZakoVddInterface() && !HasAvailableZakoTarget()) {
-        if (last_destroy_ms_ != 0) {
-            const uint64_t now_ms = GetTickCount64();
-            if (now_ms >= last_destroy_ms_ && (now_ms - last_destroy_ms_) < 800ULL) {
-                const DWORD wait_ms = static_cast<DWORD>(800ULL - (now_ms - last_destroy_ms_));
-                std::cout << "[DisplayManager] Waiting " << wait_ms
-                          << "ms for previous ZakoVDD teardown before CREATEMONITOR...\n";
-                Sleep(wait_ms);
+    if (!is_reassert && req.exclusive_virtual_display && HasZakoVddInterface()) {
+        if (!HasAvailableZakoTarget()) {
+            if (last_destroy_ms_ != 0) {
+                const uint64_t now_ms = GetTickCount64();
+                if (now_ms >= last_destroy_ms_ && (now_ms - last_destroy_ms_) < 800ULL) {
+                    const DWORD wait_ms = static_cast<DWORD>(800ULL - (now_ms - last_destroy_ms_));
+                    std::cout << "[DisplayManager] Waiting " << wait_ms
+                              << "ms for previous ZakoVDD teardown before CREATEMONITOR...\n";
+                    Sleep(wait_ms);
+                }
             }
-        }
-        if (SendZakoVddCommand(L"CREATEMONITOR")) {
-            created_zako_monitor_ = true;
-            created_here = true;
-            Sleep(900);
+            if (target_w > 0 && target_h > 0 && !sent_zako_setmodes) {
+                SendZakoVddCommand(BuildZakoSetModesCommand(target_w, target_h, target_fps));
+                sent_zako_setmodes = true;
+            }
+            if (SendZakoVddCommand(L"CREATEMONITOR")) {
+                created_zako_monitor_ = true;
+                created_here = true;
+                Sleep(900);
+            }
+        } else if (target_w > 0 && target_h > 0 && !sent_zako_setmodes) {
+            if (SendZakoVddCommand(BuildZakoSetModesCommand(target_w, target_h, target_fps))) {
+                sent_zako_setmodes = true;
+                Sleep(600);
+            }
         }
     }
 
@@ -564,15 +681,15 @@ bool DisplayManager::ApplyStreamDisplayLocked(const DisplayModeRequest& req,
         src_mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
         src_mode.id = vdd_path.sourceInfo.id;
         src_mode.adapterId = vdd_path.sourceInfo.adapterId;
-        src_mode.sourceMode.width = req.width > 0 ? req.width : 3840;
-        src_mode.sourceMode.height = req.height > 0 ? req.height : 2160;
+        src_mode.sourceMode.width = target_w > 0 ? target_w : 3840;
+        src_mode.sourceMode.height = target_h > 0 ? target_h : 2160;
         src_mode.sourceMode.pixelFormat = DISPLAYCONFIG_PIXELFORMAT_32BPP;
         src_mode.sourceMode.position = {0, 0};
 
         vdd_path.sourceInfo.modeInfoIdx = 0;
         vdd_path.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        if (req.fps > 0) {
-            vdd_path.targetInfo.refreshRate.Numerator = req.fps;
+        if (target_fps > 0) {
+            vdd_path.targetInfo.refreshRate.Numerator = target_fps;
             vdd_path.targetInfo.refreshRate.Denominator = 1;
         }
 
@@ -635,7 +752,7 @@ bool DisplayManager::ApplyStreamDisplayLocked(const DisplayModeRequest& req,
 
     TrySetHdrOnPrimary(req.enable_hdr);
     Sleep(250);
-    ApplyBestDisplayModeInMemory(active_primary_device_, req.width, req.height, req.fps, "in-memory");
+    ApplyBestDisplayModeInMemory(active_primary_device_, target_w, target_h, target_fps, "in-memory");
 
     // Log final active display topology for verification.
     UINT32 final_paths = 0, final_modes = 0;

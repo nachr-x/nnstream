@@ -869,8 +869,9 @@ final class StreamSession: ObservableObject {
         if let preset = resolutionPreset.dimensions {
             return preset
         }
-        let w = UInt16(clamping: max(640, min(7680, customWidth)))
-        let h = UInt16(clamping: max(480, min(4320, customHeight)))
+        // Align custom dimensions down to even numbers for 4:2:0 (NV12 / P010) hardware encoders.
+        let w = UInt16(clamping: max(640, min(7680, customWidth)) & ~1)
+        let h = UInt16(clamping: max(480, min(4320, customHeight)) & ~1)
         return (w, h)
     }
 
