@@ -78,6 +78,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> client_connected_{false};
     std::atomic<uint32_t> client_capabilities_{0};
+    std::atomic<uint64_t> last_client_activity_us_{0};
 
     SOCKET tcp_listen_sock_ = INVALID_SOCKET;
     std::atomic<SOCKET> tcp_client_sock_{INVALID_SOCKET};

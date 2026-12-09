@@ -8,6 +8,7 @@
 
 #include <avrt.h>
 #include <iphlpapi.h>
+#include <mstcpip.h>
 #include <netioapi.h>
 
 namespace nn::win {
@@ -327,8 +328,16 @@ void NetServer::TcpAcceptLoop() {
         setsockopt(c, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
         DWORD send_timeout_ms = 2000;
         setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&send_timeout_ms), sizeof(send_timeout_ms));
+        DWORD recv_timeout_ms = 4000;
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&recv_timeout_ms), sizeof(recv_timeout_ms));
         int sndbuf = 1024 * 1024;
         setsockopt(c, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
+        tcp_keepalive ka{};
+        ka.onoff = 1;
+        ka.keepalivetime = 5000;
+        ka.keepaliveinterval = 1000;
+        DWORD ka_bytes = 0;
+        WSAIoctl(c, SIO_KEEPALIVE_VALS, &ka, sizeof(ka), nullptr, 0, &ka_bytes, nullptr, nullptr);
         HandleTcpClient(c, client_addr);
     }
 }
@@ -343,6 +352,7 @@ void NetServer::HandleTcpClient(SOCKET client_sock, const sockaddr_in& client_ad
         tcp_client_sock_.store(client_sock);
     }
     client_capabilities_ = 0;
+    last_client_activity_us_.store(NowMicros(), std::memory_order_relaxed);
     client_connected_ = true;
 
     char ip_str[INET_ADDRSTRLEN]{};
@@ -354,7 +364,65 @@ void NetServer::HandleTcpClient(SOCKET client_sock, const sockaddr_in& client_ad
     }
     std::cout << "[NetServer] Client connected from " << ip_str << "\n";
 
+    // Dead-client watchdog: active clients send 500ms UDP Pings even on static screens.
+    // - After 3s of total TCP+UDP silence, allow a waiting new TCP connection to preempt the stale session.
+    // - After 8s of total TCP+UDP silence, tear down the zombie session automatically so display/audio restore
+    //   and the server returns to accept().
+    constexpr uint64_t kStalePreemptSilenceUs = 3000000ULL;
+    constexpr uint64_t kDeadClientTimeoutUs = 8000000ULL;
+
     while (running_) {
+        const uint64_t now_us = NowMicros();
+        const uint64_t last_us = last_client_activity_us_.load(std::memory_order_relaxed);
+        const uint64_t silent_us = (now_us >= last_us) ? (now_us - last_us) : 0ULL;
+
+        if (silent_us >= kDeadClientTimeoutUs) {
+            std::cout << "[NetServer] Client " << ip_str << " timed out (no TCP/UDP activity for "
+                      << (silent_us / 1000ULL) << "ms); closing stale session.\n";
+            break;
+        }
+
+        WSAPOLLFD pfds[2]{};
+        pfds[0].fd = client_sock;
+        pfds[0].events = POLLRDNORM;
+        ULONG nfds = 1;
+        if (silent_us >= kStalePreemptSilenceUs && tcp_listen_sock_ != INVALID_SOCKET) {
+            pfds[1].fd = tcp_listen_sock_;
+            pfds[1].events = POLLRDNORM;
+            nfds = 2;
+        }
+
+        const int poll_rc = WSAPoll(pfds, nfds, 500);
+        if (!running_) {
+            break;
+        }
+        if (poll_rc == SOCKET_ERROR) {
+            break;
+        }
+        if (poll_rc == 0) {
+            continue;
+        }
+
+        if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 &&
+            (pfds[0].revents & POLLRDNORM) == 0) {
+            break;
+        }
+
+        if ((pfds[0].revents & POLLRDNORM) == 0) {
+            if (nfds == 2 && (pfds[1].revents & POLLRDNORM) != 0) {
+                const uint64_t latest_now = NowMicros();
+                const uint64_t latest_last = last_client_activity_us_.load(std::memory_order_relaxed);
+                const uint64_t latest_silent = (latest_now >= latest_last) ? (latest_now - latest_last) : 0ULL;
+                if (latest_silent >= kStalePreemptSilenceUs) {
+                    std::cout << "[NetServer] Incoming connection while active client " << ip_str
+                              << " silent for " << (latest_silent / 1000ULL)
+                              << "ms; preempting stale session.\n";
+                    break;
+                }
+            }
+            continue;
+        }
+
         nn::proto::ControlHeader hdr{};
         if (!RecvAll(client_sock, &hdr, sizeof(hdr))) {
             break;
@@ -367,6 +435,7 @@ void NetServer::HandleTcpClient(SOCKET client_sock, const sockaddr_in& client_ad
         if (hdr.payload_len > 0 && !RecvAll(client_sock, payload.data(), payload.size())) {
             break;
         }
+        last_client_activity_us_.store(NowMicros(), std::memory_order_relaxed);
 
         switch (static_cast<nn::proto::ControlMsgType>(hdr.msg_type)) {
             case nn::proto::ControlMsgType::ClientHello: {
@@ -556,6 +625,7 @@ void NetServer::UdpRecvLoop() {
                 if (!is_probe_only) {
                     client_udp_addr_ = from;
                     has_client_udp_addr_ = true;
+                    last_client_activity_us_.store(now_us, std::memory_order_relaxed);
                 }
             }
         }
