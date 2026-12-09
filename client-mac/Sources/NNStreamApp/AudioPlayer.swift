@@ -1,4 +1,5 @@
 import AudioToolbox
+import CoreAudio
 import Foundation
 import os
 
@@ -35,6 +36,26 @@ final class AudioPlayer {
     // 2-second relative transit delay sliding window (400 * 5ms = 2.0s) for P95 - min peak jitter.
     private let transitWindowCapacity = 400
     private let jitterUpdateStride = 20 // Recompute P95 every 20 packets (~100ms) on UDP thread
+
+    // Audio route hot-swap control (serialized on `controlQueue`, never called under `lock`).
+    private let controlQueue = DispatchQueue(label: "com.nnstream.audio.control", qos: .userInitiated)
+    private let controlQueueKey = DispatchSpecificKey<UInt8>()
+    private let routeDebounceSeconds: TimeInterval = 0.20
+    private let restartRetryDelays: [TimeInterval] = [0.35, 0.70, 1.20, 2.00]
+    private var isStarted = false
+    private var lifecycleGeneration: UInt64 = 0
+    private var configuredSampleRate: Double = 48000
+    private var configuredChannels: UInt32 = 2
+    private var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
+    private var devicePropertyListenerBlock: AudioObjectPropertyListenerBlock?
+    private var observedDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var activeDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var activeDeviceName: String = "none"
+    private var activeDeviceSampleRate: Double = 0
+    private var activeDeviceOutputChannels: UInt32 = 0
+    private var pendingRestartWorkItem: DispatchWorkItem?
+    private var pendingRestartForce = false
+    private var pendingRestartReasons: [String] = []
 
     private var audioUnit: AudioComponentInstance?
     private var lock = os_unfair_lock()
@@ -95,6 +116,8 @@ final class AudioPlayer {
         transitWindow.initialize(repeating: 0, count: transitWindowCapacity)
         transitSortScratch = UnsafeMutablePointer<Int64>.allocate(capacity: transitWindowCapacity)
         transitSortScratch.initialize(repeating: 0, count: transitWindowCapacity)
+
+        controlQueue.setSpecific(key: controlQueueKey, value: 1)
     }
 
     deinit {
@@ -110,12 +133,103 @@ final class AudioPlayer {
     }
 
     func start(sampleRate: Double = 48000, channels: UInt32 = 2) {
-        stop()
+        onControlQueueSync {
+            stopOnControlQueue()
 
-        resetJitterEstimator()
+            configuredSampleRate = sampleRate
+            configuredChannels = channels
+            isStarted = true
+            lifecycleGeneration &+= 1
+
+            resetJitterEstimator()
+            installDefaultOutputListenerOnControlQueue()
+
+            let deviceID = queryDefaultOutputDeviceID()
+            attachDeviceListenersOnControlQueue(deviceID: deviceID)
+            startAudioUnitOnControlQueue(
+                preserveTargetSlots: false,
+                retryAttempt: 0,
+                reason: "initial_start"
+            )
+        }
+    }
+
+    func stop() {
+        onControlQueueSync {
+            stopOnControlQueue()
+        }
+    }
+
+    // MARK: - Audio Route Hot-Swap & Lifecycle (controlQueue Only)
+
+    private func onControlQueueSync(_ block: () -> Void) {
+        if DispatchQueue.getSpecific(key: controlQueueKey) != nil {
+            block()
+        } else {
+            controlQueue.sync(execute: block)
+        }
+    }
+
+    private func stopOnControlQueue() {
+        lifecycleGeneration &+= 1
+        isStarted = false
+        pendingRestartWorkItem?.cancel()
+        pendingRestartWorkItem = nil
+        pendingRestartForce = false
+        pendingRestartReasons.removeAll()
+
+        removeDeviceListenersOnControlQueue()
+        removeDefaultOutputListenerOnControlQueue()
+        teardownAudioUnitOnControlQueue()
+
+        activeDeviceID = AudioDeviceID(kAudioObjectUnknown)
+        activeDeviceName = "none"
+        activeDeviceSampleRate = 0
+        activeDeviceOutputChannels = 0
+    }
+
+    private func teardownAudioUnitOnControlQueue() {
         os_unfair_lock_lock(&lock)
-        resetPlaybackStateLocked()
+        running = false
+        let au = audioUnit
+        audioUnit = nil
         os_unfair_lock_unlock(&lock)
+
+        if let au = au {
+            AudioOutputUnitStop(au)
+            AudioUnitUninitialize(au)
+            AudioComponentInstanceDispose(au)
+        }
+    }
+
+    private func startAudioUnitOnControlQueue(
+        preserveTargetSlots: Bool,
+        retryAttempt: Int,
+        reason: String
+    ) {
+        guard isStarted else { return }
+
+        teardownAudioUnitOnControlQueue()
+
+        os_unfair_lock_lock(&lock)
+        resetPlaybackStateLocked(preserveTargetSlots: preserveTargetSlots)
+        os_unfair_lock_unlock(&lock)
+
+        let deviceID = queryDefaultOutputDeviceID()
+        attachDeviceListenersOnControlQueue(deviceID: deviceID)
+
+        if deviceID == AudioDeviceID(kAudioObjectUnknown) {
+            activeDeviceID = AudioDeviceID(kAudioObjectUnknown)
+            activeDeviceName = "none"
+            activeDeviceSampleRate = 0
+            activeDeviceOutputChannels = 0
+            ClientLogger.shared.warn("Audio output unavailable (\(reason)): waiting for default output device")
+            return
+        }
+
+        let devName = queryDeviceName(deviceID)
+        let devRate = queryDeviceSampleRate(deviceID)
+        let devChannels = queryDeviceOutputChannelCount(deviceID)
 
         var desc = AudioComponentDescription(
             componentType: kAudioUnitType_Output,
@@ -125,24 +239,32 @@ final class AudioPlayer {
             componentFlagsMask: 0
         )
 
-        guard let comp = AudioComponentFindNext(nil, &desc) else { return }
+        guard let comp = AudioComponentFindNext(nil, &desc) else {
+            ClientLogger.shared.error("Audio output unit component not found (\(reason))")
+            return
+        }
         var unit: AudioComponentInstance?
-        guard AudioComponentInstanceNew(comp, &unit) == noErr, let au = unit else { return }
+        let newStatus = AudioComponentInstanceNew(comp, &unit)
+        guard newStatus == noErr, let au = unit else {
+            ClientLogger.shared.error("AudioComponentInstanceNew failed (\(reason)): status=\(newStatus)")
+            scheduleRetryOnControlQueue(nextAttempt: retryAttempt + 1, reason: reason)
+            return
+        }
 
-        let bytesPerFrame = channels * 2 // 16-bit PCM
+        let bytesPerFrame = configuredChannels * 2 // 16-bit PCM
         var asbd = AudioStreamBasicDescription(
-            mSampleRate: sampleRate,
+            mSampleRate: configuredSampleRate,
             mFormatID: kAudioFormatLinearPCM,
             mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
             mBytesPerPacket: bytesPerFrame,
             mFramesPerPacket: 1,
             mBytesPerFrame: bytesPerFrame,
-            mChannelsPerFrame: channels,
+            mChannelsPerFrame: configuredChannels,
             mBitsPerChannel: 16,
             mReserved: 0
         )
 
-        AudioUnitSetProperty(
+        let fmtStatus = AudioUnitSetProperty(
             au,
             kAudioUnitProperty_StreamFormat,
             kAudioUnitScope_Input,
@@ -159,7 +281,7 @@ final class AudioPlayer {
             inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
         )
 
-        AudioUnitSetProperty(
+        let cbStatus = AudioUnitSetProperty(
             au,
             kAudioUnitProperty_SetRenderCallback,
             kAudioUnitScope_Input,
@@ -168,8 +290,17 @@ final class AudioPlayer {
             UInt32(MemoryLayout<AURenderCallbackStruct>.size)
         )
 
-        guard AudioUnitInitialize(au) == noErr, AudioOutputUnitStart(au) == noErr else {
+        let initStatus = (fmtStatus == noErr && cbStatus == noErr) ? AudioUnitInitialize(au) : (fmtStatus != noErr ? fmtStatus : cbStatus)
+        let startStatus = (initStatus == noErr) ? AudioOutputUnitStart(au) : initStatus
+        guard startStatus == noErr else {
+            if initStatus == noErr {
+                AudioUnitUninitialize(au)
+            }
             AudioComponentInstanceDispose(au)
+            ClientLogger.shared.warn(
+                "Audio output start failed (\(reason), device='\(devName)' id=\(deviceID) rate=\(Int(devRate))Hz): status=\(startStatus)"
+            )
+            scheduleRetryOnControlQueue(nextAttempt: retryAttempt + 1, reason: reason)
             return
         }
 
@@ -177,20 +308,281 @@ final class AudioPlayer {
         audioUnit = au
         running = true
         os_unfair_lock_unlock(&lock)
+
+        activeDeviceID = deviceID
+        activeDeviceName = devName
+        activeDeviceSampleRate = devRate
+        activeDeviceOutputChannels = devChannels
+        ClientLogger.shared.info(
+            "Audio output active (\(reason)): device='\(devName)' id=\(deviceID) rate=\(Int(devRate))Hz outCh=\(devChannels)"
+        )
     }
 
-    func stop() {
-        os_unfair_lock_lock(&lock)
-        running = false
-        let au = audioUnit
-        audioUnit = nil
-        os_unfair_lock_unlock(&lock)
-
-        if let au = au {
-            AudioOutputUnitStop(au)
-            AudioUnitUninitialize(au)
-            AudioComponentInstanceDispose(au)
+    private func scheduleRetryOnControlQueue(nextAttempt: Int, reason: String) {
+        guard isStarted, nextAttempt <= restartRetryDelays.count else {
+            return
         }
+        let delay = restartRetryDelays[nextAttempt - 1]
+        let gen = lifecycleGeneration
+        pendingRestartWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isStarted, self.lifecycleGeneration == gen else { return }
+            self.pendingRestartWorkItem = nil
+            self.startAudioUnitOnControlQueue(
+                preserveTargetSlots: true,
+                retryAttempt: nextAttempt,
+                reason: "\(reason)_retry\(nextAttempt)"
+            )
+        }
+        pendingRestartWorkItem = work
+        controlQueue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func scheduleRouteRestartOnControlQueue(reason: String, force: Bool) {
+        guard isStarted else { return }
+        if force {
+            pendingRestartForce = true
+        }
+        if !pendingRestartReasons.contains(reason) {
+            pendingRestartReasons.append(reason)
+        }
+        pendingRestartWorkItem?.cancel()
+        let gen = lifecycleGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isStarted, self.lifecycleGeneration == gen else { return }
+            let reasons = self.pendingRestartReasons.isEmpty ? reason : self.pendingRestartReasons.joined(separator: "+")
+            let shouldForce = self.pendingRestartForce
+            self.pendingRestartWorkItem = nil
+            self.pendingRestartForce = false
+            self.pendingRestartReasons.removeAll()
+
+            let newDeviceID = self.queryDefaultOutputDeviceID()
+            let newRate = (newDeviceID != AudioDeviceID(kAudioObjectUnknown)) ? self.queryDeviceSampleRate(newDeviceID) : 0
+            let newChannels = (newDeviceID != AudioDeviceID(kAudioObjectUnknown)) ? self.queryDeviceOutputChannelCount(newDeviceID) : 0
+
+            os_unfair_lock_lock(&self.lock)
+            let isCurrentlyRunning = self.running
+            os_unfair_lock_unlock(&self.lock)
+
+            let topologyChanged = (newDeviceID != self.activeDeviceID)
+                || (abs(newRate - self.activeDeviceSampleRate) > 1.0)
+                || (newChannels != self.activeDeviceOutputChannels)
+
+            if !shouldForce && isCurrentlyRunning && !topologyChanged {
+                return
+            }
+
+            let oldName = self.activeDeviceName
+            let newName = (newDeviceID != AudioDeviceID(kAudioObjectUnknown))
+                ? self.queryDeviceName(newDeviceID)
+                : "none"
+            ClientLogger.shared.info(
+                "Audio route change (\(reasons)): '\(oldName)' (\(Int(self.activeDeviceSampleRate))Hz/\(self.activeDeviceOutputChannels)ch) -> '\(newName)' (\(Int(newRate))Hz/\(newChannels)ch)"
+            )
+
+            self.startAudioUnitOnControlQueue(
+                preserveTargetSlots: true,
+                retryAttempt: 0,
+                reason: "hot_swap:\(reasons)"
+            )
+        }
+        pendingRestartWorkItem = work
+        controlQueue.asyncAfter(deadline: .now() + routeDebounceSeconds, execute: work)
+    }
+
+    private func installDefaultOutputListenerOnControlQueue() {
+        removeDefaultOutputListenerOnControlQueue()
+
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleRouteRestartOnControlQueue(reason: "default_device", force: true)
+        }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            controlQueue,
+            block
+        )
+        if status == noErr {
+            defaultOutputListenerBlock = block
+        } else {
+            ClientLogger.shared.warn("Failed to register default audio output listener: status=\(status)")
+        }
+    }
+
+    private func removeDefaultOutputListenerOnControlQueue() {
+        guard let block = defaultOutputListenerBlock else { return }
+        defaultOutputListenerBlock = nil
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectRemovePropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            controlQueue,
+            block
+        )
+    }
+
+    private func attachDeviceListenersOnControlQueue(deviceID: AudioDeviceID) {
+        guard deviceID != observedDeviceID else { return }
+        removeDeviceListenersOnControlQueue()
+        guard deviceID != AudioDeviceID(kAudioObjectUnknown) else { return }
+
+        let block: AudioObjectPropertyListenerBlock = { [weak self] numAddresses, addresses in
+            guard let self = self else { return }
+            var sawAlive = false
+            var sawSampleRate = false
+            var sawStreamConfig = false
+            for i in 0..<Int(numAddresses) {
+                switch addresses[i].mSelector {
+                case kAudioDevicePropertyDeviceIsAlive:
+                    sawAlive = true
+                case kAudioDevicePropertyNominalSampleRate:
+                    sawSampleRate = true
+                case kAudioDevicePropertyStreamConfiguration:
+                    sawStreamConfig = true
+                default:
+                    break
+                }
+            }
+            if sawAlive {
+                self.scheduleRouteRestartOnControlQueue(reason: "device_alive", force: true)
+            }
+            if sawSampleRate {
+                self.scheduleRouteRestartOnControlQueue(reason: "sample_rate", force: false)
+            }
+            if sawStreamConfig {
+                self.scheduleRouteRestartOnControlQueue(reason: "stream_config", force: false)
+            }
+        }
+
+        let properties = observedDevicePropertyAddresses()
+        var registeredAny = false
+        for var addr in properties {
+            if AudioObjectAddPropertyListenerBlock(deviceID, &addr, controlQueue, block) == noErr {
+                registeredAny = true
+            }
+        }
+        if registeredAny {
+            observedDeviceID = deviceID
+            devicePropertyListenerBlock = block
+        }
+    }
+
+    private func removeDeviceListenersOnControlQueue() {
+        guard observedDeviceID != AudioDeviceID(kAudioObjectUnknown),
+              let block = devicePropertyListenerBlock else {
+            observedDeviceID = AudioDeviceID(kAudioObjectUnknown)
+            devicePropertyListenerBlock = nil
+            return
+        }
+        let devID = observedDeviceID
+        observedDeviceID = AudioDeviceID(kAudioObjectUnknown)
+        devicePropertyListenerBlock = nil
+
+        for var addr in observedDevicePropertyAddresses() {
+            AudioObjectRemovePropertyListenerBlock(devID, &addr, controlQueue, block)
+        }
+    }
+
+    private func observedDevicePropertyAddresses() -> [AudioObjectPropertyAddress] {
+        [
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyNominalSampleRate,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            ),
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsAlive,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            ),
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreamConfiguration,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            ),
+        ]
+    }
+
+    private func queryDefaultOutputDeviceID() -> AudioDeviceID {
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            0,
+            nil,
+            &size,
+            &deviceID
+        )
+        return (status == noErr) ? deviceID : AudioDeviceID(kAudioObjectUnknown)
+    }
+
+    private func queryDeviceName(_ deviceID: AudioDeviceID) -> String {
+        var nameRef: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioObjectPropertyName,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &nameRef)
+        if status == noErr, let str = nameRef?.takeRetainedValue() as String? {
+            return str
+        }
+        return "Device#\(deviceID)"
+    }
+
+    private func queryDeviceSampleRate(_ deviceID: AudioDeviceID) -> Double {
+        var rate: Float64 = 0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &rate)
+        return (status == noErr) ? rate : 0
+    }
+
+    private func queryDeviceOutputChannelCount(_ deviceID: AudioDeviceID) -> UInt32 {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &size) == noErr, size > 0 else {
+            return 0
+        }
+        let raw = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(size),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, raw) == noErr else {
+            return 0
+        }
+        let ablPtr = raw.assumingMemoryBound(to: AudioBufferList.self)
+        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+        var totalChannels: UInt32 = 0
+        for buf in buffers {
+            totalChannels += buf.mNumberChannels
+        }
+        return totalChannels
     }
 
     /// Enqueues a single 5ms stereo PCM16 packet from the UDP receiver thread.
@@ -361,13 +753,15 @@ final class AudioPlayer {
 
     // MARK: - Playback State Machine & CoreAudio Render Callback
 
-    private func resetPlaybackStateLocked() {
+    private func resetPlaybackStateLocked(preserveTargetSlots: Bool = false) {
         clearSlotsLocked()
         state = .buffering
         hasSeqSync = false
         playSeq = 0
         highestReceivedSeq = 0
-        targetSlots = minTargetSlots
+        if !preserveTargetSlots {
+            targetSlots = minTargetSlots
+        }
         currentBlockValid = false
         slotByteOffset = 0
         hasLastGoodBlock = false
