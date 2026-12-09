@@ -906,7 +906,7 @@ private:
                         should_drop_oldest = (total_est_ms > 100ULL || send_queue.size() >= 6);
                     }
                 } else if (!send_queue.empty() && !send_queue.front().encoded.is_idr) {
-                    should_drop_oldest = (send_queue.size() >= 2);
+                    should_drop_oldest = (send_queue.size() >= 3);
                 }
 
                 if (should_drop_oldest) {

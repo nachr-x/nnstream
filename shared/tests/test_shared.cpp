@@ -313,7 +313,8 @@ void TestAwaitingIdrDoesNotEvictInflightIdr() {
 void TestPacingWindowSmoothing() {
     nn::net::VideoPacketizer packetizer;
 
-    // High-bitrate LAN (200 Mbps @ 60fps): small frames blast immediately, large IDR spreads <= 50% budget.
+    // High-bitrate LAN (200 Mbps @ 60fps): small frames blast immediately; large IDR honors ~500 Mbps burst cap
+    // without exceeding 1.5x frame budget.
     std::vector<uint8_t> small_payload(8 * 1024, 0xAA);
     auto small_pkt = packetizer.Packetize(1, small_payload.data(), small_payload.size(), 1000, 0,
                                           nn::proto::CodecType::Hevc8Bit, 10, 200000, 60);
@@ -324,8 +325,33 @@ void TestPacingWindowSmoothing() {
     auto large_pkt = packetizer.Packetize(2, large_idr.data(), large_idr.size(), 17666, nn::proto::kVideoFlagIdr,
                                           nn::proto::CodecType::Hevc8Bit, 10, 200000, 60);
     NN_CHECK(large_pkt.datagrams.size() > 24);
-    NN_CHECK(large_pkt.pacing_interval_us >= 11);
-    NN_CHECK(large_pkt.pacing_interval_us * large_pkt.datagrams.size() <= 8333);
+    NN_CHECK(large_pkt.pacing_interval_us >= 20);
+    const uint64_t lan60_send_us =
+        static_cast<uint64_t>(large_pkt.pacing_interval_us) * (large_pkt.datagrams.size() - 1);
+    NN_CHECK(lan60_send_us <= 25000ULL);
+    uint64_t lan60_wire_bytes = 0;
+    for (const auto& dg : large_pkt.datagrams) {
+        lan60_wire_bytes += dg.bytes.size() + 42ULL;
+    }
+    const double lan60_wire_mbps = (static_cast<double>(lan60_wire_bytes) * 8.0) / static_cast<double>(lan60_send_us);
+    NN_CHECK(lan60_wire_mbps <= 525.0);
+
+    // High-bitrate 5K@120Hz LAN (300 Mbps, 10% FEC): 680KB window-drag/IDR frame stays capped near 650 Mbps
+    // (~17 us/pkt, ~9.5ms total) instead of collapsing to 7 us (1.6+ Gbps) inside a 4.16ms window.
+    std::vector<uint8_t> lan5k_idr(680 * 1024, 0xDD);
+    auto lan5k_pkt = packetizer.Packetize(20, lan5k_idr.data(), lan5k_idr.size(), 25000, nn::proto::kVideoFlagIdr,
+                                          nn::proto::CodecType::Hevc10BitHdr, 10, 300000, 120);
+    NN_CHECK(lan5k_pkt.datagrams.size() >= 550);
+    NN_CHECK(lan5k_pkt.pacing_interval_us >= 16);
+    const uint64_t lan5k_send_us =
+        static_cast<uint64_t>(lan5k_pkt.pacing_interval_us) * (lan5k_pkt.datagrams.size() - 1);
+    NN_CHECK(lan5k_send_us <= 12500ULL);
+    uint64_t lan5k_wire_bytes = 0;
+    for (const auto& dg : lan5k_pkt.datagrams) {
+        lan5k_wire_bytes += dg.bytes.size() + 42ULL;
+    }
+    const double lan5k_wire_mbps = (static_cast<double>(lan5k_wire_bytes) * 8.0) / static_cast<double>(lan5k_send_us);
+    NN_CHECK(lan5k_wire_mbps <= 700.0);
 
     // Low-bitrate WAN/VPN (20 Mbps @ 30fps, 20% FEC, 1200B tunnel shard):
     // 1) Normal 83KB P-frame paces cleanly at <= 31 Mbps wire rate within 1 frame budget (33.3ms).

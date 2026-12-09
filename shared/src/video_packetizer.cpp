@@ -154,13 +154,16 @@ PacketizedFrame VideoPacketizer::Packetize(uint32_t frame_id,
 
     // Smooth UDP pacing:
     // - High-bitrate LAN (>= 60 Mbps): small frames (<= 24 packets) blast immediately; larger frames
-    //   spread up to 50% of frame budget at ~2.5x target bitrate (100..650 Mbps) to preserve 120Hz latency.
+    //   honor the ~2.5x target wire-rate cap (100..650 Mbps, including ~42B Eth/IP/UDP overhead) with
+    //   a 1.5x frame-budget upper window so 5K@120Hz 600-700KB frames never spike to 1.6+ Gbps and
+    //   overflow switch / NIC RX FIFOs, while normal 4K/5K frames still finish well within 1 frame.
     // - Low-bitrate WAN/VPN (< 60 Mbps): start smoothing above 8 packets and strictly honor the ~1.5x
     //   target wire-rate cap (including ~60B IP/UDP/WireGuard header overhead) for ALL frames (including
     //   large scene-cut P-frames and 150-200KB IDRs), allowing multi-frame spread up to 2.5x frame budget
     //   so large frames never spike to 60-85 Mbps and trip VPS/ISP rate policers.
     constexpr uint32_t kLowBitrateThresholdKbps = 60000u;
-    constexpr uint64_t kWireOverheadBytesPerPacket = 60ULL;
+    constexpr uint64_t kLanWireOverheadBytesPerPacket = 42ULL;
+    constexpr uint64_t kWanWireOverheadBytesPerPacket = 60ULL;
     const bool low_bitrate_mode = (target_bitrate_kbps > 0 && target_bitrate_kbps < kLowBitrateThresholdKbps);
     const size_t min_paced_packets = low_bitrate_mode ? 8u : 24u;
 
@@ -175,7 +178,7 @@ PacketizedFrame VideoPacketizer::Packetize(uint32_t frame_id,
                 100000ULL);
             uint64_t total_wire_bytes = 0;
             for (const auto& dg : out.datagrams) {
-                total_wire_bytes += dg.bytes.size() + kWireOverheadBytesPerPacket;
+                total_wire_bytes += dg.bytes.size() + kWanWireOverheadBytesPerPacket;
             }
             const uint64_t avg_wire_bits =
                 (total_wire_bytes * 8ULL) / static_cast<uint64_t>(out.datagrams.size());
@@ -183,20 +186,20 @@ PacketizedFrame VideoPacketizer::Packetize(uint32_t frame_id,
                 std::max<uint64_t>(1ULL, (avg_wire_bits * 1000ULL) / burst_kbps));
             out.pacing_interval_us = std::min(by_max_window, target_burst_us);
         } else {
-            const uint32_t max_window_us = (frame_budget_us * 50u) / 100u;
+            const uint32_t max_window_us = (frame_budget_us * 150u) / 100u; // Hard cap: 1.5x frame budget
             const uint32_t by_window = max_window_us / static_cast<uint32_t>(out.datagrams.size());
             const uint64_t burst_kbps = std::clamp<uint64_t>(
                 static_cast<uint64_t>(target_bitrate_kbps) * 5ULL / 2ULL,
                 100000ULL,
                 650000ULL);
-            uint64_t total_dgram_bytes = 0;
+            uint64_t total_wire_bytes = 0;
             for (const auto& dg : out.datagrams) {
-                total_dgram_bytes += dg.bytes.size();
+                total_wire_bytes += dg.bytes.size() + kLanWireOverheadBytesPerPacket;
             }
-            const uint64_t avg_dgram_bits =
-                (total_dgram_bytes * 8ULL) / static_cast<uint64_t>(out.datagrams.size());
+            const uint64_t avg_wire_bits =
+                (total_wire_bytes * 8ULL) / static_cast<uint64_t>(out.datagrams.size());
             const uint32_t target_burst_us = static_cast<uint32_t>(
-                std::max<uint64_t>(1ULL, (avg_dgram_bits * 1000ULL) / burst_kbps));
+                std::max<uint64_t>(1ULL, (avg_wire_bits * 1000ULL) / burst_kbps));
             out.pacing_interval_us = std::min(by_window, target_burst_us);
         }
     } else {
