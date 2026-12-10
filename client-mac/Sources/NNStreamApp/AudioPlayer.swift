@@ -27,8 +27,9 @@ final class AudioPlayer {
     private let slotMask: UInt32 = 63
 
     // Adaptive target buffer bounds in 5ms slots:
-    // 15ms (wired LAN) / 35ms (Bluetooth e.g. AirPods) .. 85ms (high jitter WAN/cellular).
-    private let wiredMinTargetSlots = 3
+    // 25ms (wired LAN: safely covers 10ms WASAPI batches + ~10.67ms CoreAudio 512-frame callbacks) /
+    // 35ms (Bluetooth e.g. AirPods) .. 85ms (high jitter WAN/cellular).
+    private let wiredMinTargetSlots = 5
     private let bluetoothMinTargetSlots = 7
     private let maxTargetSlots = 17
     private let maxExtraHeadroomSlots = 8 // Allow +40ms above target before gentle catch-up
@@ -76,8 +77,8 @@ final class AudioPlayer {
     private var hasSeqSync = false
     private var playSeq: UInt32 = 0
     private var highestReceivedSeq: UInt32 = 0
-    private var activeMinTargetSlots = 3
-    private var targetSlots = 3
+    private var activeMinTargetSlots = 5
+    private var targetSlots = 5
     private var currentBlockValid = false
     private var slotByteOffset = 0
     private var hasLastGoodBlock = false
@@ -85,6 +86,14 @@ final class AudioPlayer {
     private var needFadeIn = true
     private var hasCrossfadeSource = false
     private var lowWaterStreakBlocks = 0
+
+    // Diagnostic counters (incremented under `lock`, flushed at most once per 5s on UDP thread).
+    private var statUnderrunPlcBlocks: UInt32 = 0
+    private var statLostPlcBlocks: UInt32 = 0
+    private var statRebufferCount: UInt32 = 0
+    private var statSkipBlocks: UInt32 = 0
+    private var statLateDroppedPackets: UInt32 = 0
+    private var lastDiagFlushUs: UInt64 = 0
 
     // Jitter estimator state (accessed only from the single UDP receiver thread & reset in start()).
     private let transitWindow: UnsafeMutablePointer<Int64>
@@ -95,7 +104,7 @@ final class AudioPlayer {
     private var prevRelTransitUs: Int64 = 0
     private var ewmaJitterMs: Double = 0.0
     private var p95PeakJitterMs: Double = 0.0
-    private var smoothedTargetDelayMs: Double = 15.0
+    private var smoothedTargetDelayMs: Double = 25.0
     private var transitWindowPos = 0
     private var transitWindowCount = 0
     private var packetsSinceJitterUpdate = 0
@@ -618,44 +627,30 @@ final class AudioPlayer {
         guard isRunningNow else { return }
 
         // Update jitter estimator outside the audio lock (single-producer UDP thread).
+        let nowUs = DispatchTime.now().uptimeNanoseconds / 1000
         var updatedTargetSlots: Int? = nil
         if !isRecovered && timestampUs > 0 {
-            let recvUs = DispatchTime.now().uptimeNanoseconds / 1000
             updatedTargetSlots = updateJitterEstimator(
                 sendUs: timestampUs,
-                recvUs: recvUs,
+                recvUs: nowUs,
                 minSlots: currentMinSlots
             )
         }
 
+        var diagLogMessage: String? = nil
+
         os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
+        if running {
+            if let newTarget = updatedTargetSlots {
+                targetSlots = max(activeMinTargetSlots, newTarget)
+            }
 
-        guard running else { return }
-
-        if let newTarget = updatedTargetSlots {
-            targetSlots = max(activeMinTargetSlots, newTarget)
-        }
-
-        if !hasSeqSync {
-            clearSlotsLocked()
-            playSeq = seq
-            highestReceivedSeq = seq
-            hasSeqSync = true
-            state = .buffering
-            currentBlockValid = false
-            slotByteOffset = 0
-            consecutivePlcSlots = 0
-            lowWaterStreakBlocks = 0
-            needFadeIn = true
-            hasCrossfadeSource = false
-        } else {
-            let diff = seqDiff(seq, playSeq)
-            if diff < -Int32(slotCount) || diff >= Int32(slotCount) {
-                // Large sequence discontinuity (e.g. host restarted audio capture) -> clean resync.
+            var acceptPacket = true
+            if !hasSeqSync {
                 clearSlotsLocked()
                 playSeq = seq
                 highestReceivedSeq = seq
+                hasSeqSync = true
                 state = .buffering
                 currentBlockValid = false
                 slotByteOffset = 0
@@ -663,27 +658,68 @@ final class AudioPlayer {
                 lowWaterStreakBlocks = 0
                 needFadeIn = true
                 hasCrossfadeSource = false
-            } else if diff < 0 {
-                // Packet arrived after its playback time slot already passed.
-                return
+            } else {
+                let diff = seqDiff(seq, playSeq)
+                if diff < -Int32(slotCount) || diff >= Int32(slotCount) {
+                    // Large sequence discontinuity (e.g. host restarted audio capture) -> clean resync.
+                    clearSlotsLocked()
+                    playSeq = seq
+                    highestReceivedSeq = seq
+                    state = .buffering
+                    currentBlockValid = false
+                    slotByteOffset = 0
+                    consecutivePlcSlots = 0
+                    lowWaterStreakBlocks = 0
+                    needFadeIn = true
+                    hasCrossfadeSource = false
+                } else if diff < 0 {
+                    // Packet arrived after its playback time slot already passed.
+                    statLateDroppedPackets &+= 1
+                    acceptPacket = false
+                }
+            }
+
+            if acceptPacket {
+                let idx = Int(seq & slotMask)
+                if !(slotValid[idx] && slotSeq[idx] == seq) {
+                    data.withUnsafeBytes { raw in
+                        guard let src = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                        slotBuffer.advanced(by: idx * slotBytes).update(from: src, count: slotBytes)
+                    }
+                    slotSeq[idx] = seq
+                    slotValid[idx] = true
+
+                    if seqDiff(seq, highestReceivedSeq) > 0 {
+                        highestReceivedSeq = seq
+                    }
+                }
+            }
+
+            if lastDiagFlushUs == 0 {
+                lastDiagFlushUs = nowUs
+            } else if nowUs >= lastDiagFlushUs + 5_000_000 {
+                lastDiagFlushUs = nowUs
+                let uPlc = statUnderrunPlcBlocks
+                let lPlc = statLostPlcBlocks
+                let rebuf = statRebufferCount
+                let skips = statSkipBlocks
+                let late = statLateDroppedPackets
+                statUnderrunPlcBlocks = 0
+                statLostPlcBlocks = 0
+                statRebufferCount = 0
+                statSkipBlocks = 0
+                statLateDroppedPackets = 0
+                if uPlc > 0 || lPlc > 0 || rebuf > 0 || skips > 0 || late > 0 {
+                    let tMs = targetSlots * 5
+                    diagLogMessage =
+                        "[AudioStats] underrun_plc=\(uPlc) lost_plc=\(lPlc) rebuffer=\(rebuf) skip=\(skips) late_drop=\(late) target=\(tMs)ms"
+                }
             }
         }
+        os_unfair_lock_unlock(&lock)
 
-        let idx = Int(seq & slotMask)
-        if slotValid[idx] && slotSeq[idx] == seq {
-            // Duplicate packet (e.g. both original and recovered arrived).
-            return
-        }
-
-        data.withUnsafeBytes { raw in
-            guard let src = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            slotBuffer.advanced(by: idx * slotBytes).update(from: src, count: slotBytes)
-        }
-        slotSeq[idx] = seq
-        slotValid[idx] = true
-
-        if seqDiff(seq, highestReceivedSeq) > 0 {
-            highestReceivedSeq = seq
+        if let msg = diagLogMessage {
+            ClientLogger.shared.warn(msg)
         }
     }
 
@@ -802,6 +838,12 @@ final class AudioPlayer {
         needFadeIn = true
         hasCrossfadeSource = false
         lowWaterStreakBlocks = 0
+        statUnderrunPlcBlocks = 0
+        statLostPlcBlocks = 0
+        statRebufferCount = 0
+        statSkipBlocks = 0
+        statLateDroppedPackets = 0
+        lastDiagFlushUs = 0
         memset(lastGoodBlock, 0, slotBytes)
         memset(currentBlock, 0, slotBytes)
         memset(crossfadeSource, 0, crossfadeFrames * 4)
@@ -882,6 +924,7 @@ final class AudioPlayer {
 
         // 1. Fast-host drift / burst catch-up: smoothly skip 1 slot (5ms) with crossfade.
         if queuedSpan > maxAllowedSlots {
+            statSkipBlocks &+= 1
             lowWaterStreakBlocks = 0
             captureCrossfadeTailFromCurrentOrLastLocked()
             if queuedSpan > targetSlots + 24 {
@@ -950,10 +993,19 @@ final class AudioPlayer {
         }
 
         // 4. Missing slot: smooth exponential decay PLC for up to 3 blocks (15ms), then re-buffer.
+        //    Distinguish true packet loss (newer packets already arrived -> advance playSeq past the gap)
+        //    from a transient underrun (no newer packet yet -> hold playSeq so packets arriving 1ms later
+        //    are played smoothly instead of being discarded as late).
+        let hasNewerPacket = hasSeqSync && seqDiff(highestReceivedSeq, playSeq) > 0
         consecutivePlcSlots += 1
         lowWaterStreakBlocks = 0
 
         if consecutivePlcSlots <= maxConsecutivePlcSlots && hasLastGoodBlock {
+            if hasNewerPacket {
+                statLostPlcBlocks &+= 1
+            } else {
+                statUnderrunPlcBlocks &+= 1
+            }
             let startGain: Float
             let endGain: Float
             switch consecutivePlcSlots {
@@ -970,13 +1022,16 @@ final class AudioPlayer {
             synthesizePlcBlockLocked(startGain: startGain, endGain: endGain)
             saveTailOfCurrentBlockForCrossfadeLocked()
             needFadeIn = true
-            playSeq &+= 1
+            if hasNewerPacket {
+                playSeq &+= 1
+            }
             currentBlockValid = true
             slotByteOffset = 0
             return true
         }
 
         // 4th consecutive missing block (after 15ms fade to zero): transition to pre-roll buffering.
+        statRebufferCount &+= 1
         state = .buffering
         needFadeIn = true
         hasCrossfadeSource = false
