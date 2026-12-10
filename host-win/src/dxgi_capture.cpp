@@ -211,6 +211,16 @@ bool DxgiCapture::InitDuplication(const std::wstring& target_gdi_device, bool pr
         mt->SetMultithreadProtected(TRUE);
     }
 
+    // Request highest DXGI GPU thread priority (+7) so DXGI capture, HDR shader conversion, and
+    // hardware encoding stay responsive even when a game saturates GPU 3D utilization near 100%.
+    int applied_gpu_prio = 0;
+    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_dev;
+    if (SUCCEEDED(device_.As(&dxgi_dev))) {
+        if (SUCCEEDED(dxgi_dev->SetGPUThreadPriority(7))) {
+            applied_gpu_prio = 7;
+        }
+    }
+
     // Prefer DuplicateOutput1 to capture 16-bit floating-point HDR surfaces when HDR is enabled;
     // automatically fall back to standard DuplicateOutput if DuplicateOutput1 is unsupported.
     hr = E_FAIL;
@@ -257,7 +267,8 @@ bool DxgiCapture::InitDuplication(const std::wstring& target_gdi_device, bool pr
     format_ = ddesc.ModeDesc.Format;
     std::cout << "[DXGI] Attached output on adapter='" << adapter_name_ << "' (" << chosen_hex
               << ", vram=" << (static_cast<uint64_t>(chosen_desc.DedicatedVideoMemory) / (1024ULL * 1024ULL))
-              << "MB) " << width_ << "x" << height_ << " fmt=" << static_cast<int>(format_) << "\n";
+              << "MB) " << width_ << "x" << height_ << " fmt=" << static_cast<int>(format_)
+              << " gpu_prio=" << applied_gpu_prio << "\n";
     return true;
 }
 

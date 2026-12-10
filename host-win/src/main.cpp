@@ -115,10 +115,35 @@ struct SendJob {
     uint16_t host_encode_10us = 0;
 };
 
+// Boost host process CPU + WDDM GPU scheduling priority (OBS / Sunshine pattern) so capture,
+// HDR conversion, encoding, and audio stay responsive even when a game saturates GPU 3D near 100%.
+void BoostHostProcessPriorities() {
+    const BOOL cpu_ok = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+
+    using D3DKMTSetProcessSchedulingPriorityClassFn = LONG(WINAPI*)(HANDLE, int);
+    constexpr int kGpuPrioHigh = 4;     // D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH
+    constexpr int kGpuPrioRealtime = 5; // D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME
+    const char* gpu_class = "default";
+    if (HMODULE gdi32 = GetModuleHandleW(L"gdi32.dll")) {
+        auto set_gpu_prio = reinterpret_cast<D3DKMTSetProcessSchedulingPriorityClassFn>(
+            GetProcAddress(gdi32, "D3DKMTSetProcessSchedulingPriorityClass"));
+        if (set_gpu_prio) {
+            if (set_gpu_prio(GetCurrentProcess(), kGpuPrioRealtime) == 0) {
+                gpu_class = "REALTIME";
+            } else if (set_gpu_prio(GetCurrentProcess(), kGpuPrioHigh) == 0) {
+                gpu_class = "HIGH";
+            }
+        }
+    }
+    std::cout << "[Host] Process priority boosted: cpu=" << (cpu_ok ? "HIGH" : "default")
+              << " wddm_gpu=" << gpu_class << "\n";
+}
+
 class HostApp {
 public:
     bool Start() {
         timeBeginPeriod(1);
+        BoostHostProcessPriorities();
         nn::win::SyncThreadToInputDesktop();
         audio_router_.RecoverFromCrashState();
 
@@ -518,6 +543,9 @@ private:
     void StreamLoop() {
         DWORD task_idx = 0;
         HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
+        if (mmcss) {
+            AvSetMmThreadPriority(mmcss, AVRT_PRIORITY_HIGH);
+        }
 
         // Attach to the active input desktop (supports Default desktop, Winlogon Lock Screen, and UAC prompts).
         nn::win::SyncThreadToInputDesktop();
@@ -649,6 +677,9 @@ private:
         std::thread sender_thread([&, route_mtu]() {
             DWORD send_task_idx = 0;
             HANDLE send_mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &send_task_idx);
+            if (send_mmcss) {
+                AvSetMmThreadPriority(send_mmcss, AVRT_PRIORITY_HIGH);
+            }
             nn::net::VideoPacketizer packetizer;
             HybridDeadlineWaiter deadline_waiter;
 
