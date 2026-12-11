@@ -301,39 +301,42 @@ void AudioCapture::CaptureLoop() {
         }
 
         Microsoft::WRL::ComPtr<IMMDevice> device;
-        bool using_explicit_target = false;
-        if (!desired_id.empty()) {
-            HRESULT hr_dev = enumerator->GetDevice(desired_id.c_str(), &device);
-            DWORD state = 0;
-            if (SUCCEEDED(hr_dev) && device && SUCCEEDED(device->GetState(&state)) && state == DEVICE_STATE_ACTIVE) {
-                using_explicit_target = true;
-            } else {
-                device.Reset();
+        bool using_virtual_target = false;
+        // Always prefer Windows' active default render endpoint so if a third-party app,
+        // PnP display switch, or the user changes the default output mid-stream, loopback
+        // immediately follows the audible endpoint instead of recording silence on a stale sink.
+        if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) || !device) {
+            if (!desired_id.empty()) {
+                HRESULT hr_dev = enumerator->GetDevice(desired_id.c_str(), &device);
+                DWORD state = 0;
+                if (SUCCEEDED(hr_dev) && device && SUCCEEDED(device->GetState(&state)) && state == DEVICE_STATE_ACTIVE) {
+                    using_virtual_target = true;
+                } else {
+                    device.Reset();
+                }
             }
         }
 
         if (!device) {
-            if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) || !device) {
-                if (on_no_default_) {
-                    const std::wstring fallback_id = on_no_default_();
-                    if (!fallback_id.empty()) {
-                        {
-                            std::lock_guard<std::mutex> lock(target_mutex_);
-                            target_device_id_ = fallback_id;
-                        }
-                        unregister_notifier();
-                        continue;
+            if (on_no_default_) {
+                const std::wstring fallback_id = on_no_default_();
+                if (!fallback_id.empty()) {
+                    {
+                        std::lock_guard<std::mutex> lock(target_mutex_);
+                        target_device_id_ = fallback_id;
                     }
+                    unregister_notifier();
+                    continue;
                 }
-                if (!logged_no_endpoint) {
-                    std::cerr << "[Audio] No default render audio endpoint found; waiting for audio device...\n";
-                    logged_no_endpoint = true;
-                }
-                last_init_fail_hr = S_OK;
-                unregister_notifier();
-                Sleep(1000);
-                continue;
             }
+            if (!logged_no_endpoint) {
+                std::cerr << "[Audio] No default render audio endpoint found; waiting for audio device...\n";
+                logged_no_endpoint = true;
+            }
+            last_init_fail_hr = S_OK;
+            unregister_notifier();
+            Sleep(1000);
+            continue;
         }
         logged_no_endpoint = false;
 
@@ -343,10 +346,15 @@ void AudioCapture::CaptureLoop() {
             active_id = id_str;
             CoTaskMemFree(id_str);
         }
-        notifier->SetWatchState(!using_explicit_target, active_id);
+        if (!desired_id.empty() && active_id == desired_id) {
+            using_virtual_target = true;
+        }
+        // Always observe default playback endpoint changes so audio never goes silent if
+        // another app/service or the user switches Windows' default audio device mid-stream.
+        notifier->SetWatchState(true, active_id);
 
         SilentRenderKeepAlive keep_alive;
-        if (using_explicit_target) {
+        if (using_virtual_target || !desired_id.empty()) {
             keep_alive.Start(device.Get());
         }
 
@@ -403,7 +411,7 @@ void AudioCapture::CaptureLoop() {
             continue;
         }
 
-        std::cout << "[Audio] WASAPI Loopback active (" << (using_explicit_target ? "virtual-sink" : "default")
+        std::cout << "[Audio] WASAPI Loopback active (" << (using_virtual_target ? "virtual-sink" : "default")
                   << "): " << src_rate << "Hz " << src_ch << "ch "
                   << (is_float ? "float32" : ("int" + std::to_string(src_bits)))
                   << " -> 48000Hz 2ch PCM16 (5ms chunks)\n";
