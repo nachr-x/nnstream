@@ -165,6 +165,7 @@ final class MetalStreamNSView: NSView {
     private var remoteCursorVisible = true
     private var isLeftMouseDown = false
     private var leftMouseDownStartedInAbsoluteMode = false
+    private var pressedMouseButtons: Set<UInt8> = []
     private var deferredRelativeLockWorkItem: DispatchWorkItem?
     private var pendingWarpNormalizedPos: CGPoint?
     private var activeModifierFlags: NSEvent.ModifierFlags = []
@@ -226,8 +227,11 @@ final class MetalStreamNSView: NSView {
 
     override var acceptsFirstResponder: Bool { true }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func resignFirstResponder() -> Bool {
         releaseAllPressedKeys()
+        releaseAllPressedMouseButtons()
         return super.resignFirstResponder()
     }
 
@@ -283,6 +287,7 @@ final class MetalStreamNSView: NSView {
         // (when enabled, Cmd+W forwards to Windows as Ctrl+W to close tabs; disconnect stays on Option+Cmd+E or close button).
         if !swapCommandToCtrl && mods == [.command] && kc == 0x0D {
             releaseAllPressedKeys()
+            releaseAllPressedMouseButtons()
             setRelativeMouseMode(false)
             onRequestCloseConfirm?()
             return nil
@@ -348,6 +353,7 @@ final class MetalStreamNSView: NSView {
         for (name, obj) in releaseNames {
             let obs = nc.addObserver(forName: name, object: obj, queue: .main) { [weak self] _ in
                 self?.releaseAllPressedKeys()
+                self?.releaseAllPressedMouseButtons()
             }
             focusObservers.append(obs)
         }
@@ -355,8 +361,7 @@ final class MetalStreamNSView: NSView {
         // NOT during fullscreen transitions (which would falsely unhide the macOS cursor over a game!).
         let appResign = nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self = self else { return }
-            self.isLeftMouseDown = false
-            self.leftMouseDownStartedInAbsoluteMode = false
+            self.releaseAllPressedMouseButtons()
             self.cancelDeferredRelativeLock()
             self.setRelativeMouseMode(false)
         }
@@ -647,8 +652,7 @@ final class MetalStreamNSView: NSView {
 
     func resetCursorState() {
         cancelDeferredRelativeLock()
-        isLeftMouseDown = false
-        leftMouseDownStartedInAbsoluteMode = false
+        releaseAllPressedMouseButtons()
         pendingWarpNormalizedPos = nil
         remoteCursorVisible = true
         cachedCursorShape = nil
@@ -791,6 +795,26 @@ final class MetalStreamNSView: NSView {
     override func rightMouseDragged(with event: NSEvent) { sendMouseMotion(event) }
     override func otherMouseDragged(with event: NSEvent) { sendMouseMotion(event) }
 
+    private func sendMouseButton(_ button: UInt8, pressed: Bool) {
+        if pressed {
+            pressedMouseButtons.insert(button)
+        } else {
+            pressedMouseButtons.remove(button)
+        }
+        core?.sendMouseButton(button, pressed: pressed)
+    }
+
+    func releaseAllPressedMouseButtons() {
+        isLeftMouseDown = false
+        leftMouseDownStartedInAbsoluteMode = false
+        let held = pressedMouseButtons
+        pressedMouseButtons.removeAll()
+        guard !held.isEmpty, let core = core, core.isConnected else { return }
+        for btn in held {
+            core.sendMouseButton(btn, pressed: false)
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         onMouseInteraction?()
         window?.makeFirstResponder(self)
@@ -805,14 +829,14 @@ final class MetalStreamNSView: NSView {
                 setLocalCursorHidden(true)
             }
         }
-        core?.sendMouseButton(1, pressed: true)
+        sendMouseButton(1, pressed: true)
     }
 
     override func mouseUp(with event: NSEvent) {
         let wasDragInAbsoluteMode = isLeftMouseDown && leftMouseDownStartedInAbsoluteMode && !relativeMouseMode
         isLeftMouseDown = false
         leftMouseDownStartedInAbsoluteMode = false
-        core?.sendMouseButton(1, pressed: false)
+        sendMouseButton(1, pressed: false)
 
         if wasDragInAbsoluteMode && !remoteCursorVisible && autoRelativeMouseEnabled && NSApp.isActive {
             cancelDeferredRelativeLock()
@@ -830,19 +854,21 @@ final class MetalStreamNSView: NSView {
     }
     override func rightMouseDown(with event: NSEvent) {
         onMouseInteraction?()
+        window?.makeFirstResponder(self)
         reconcileModifiers(with: event.modifierFlags)
-        core?.sendMouseButton(2, pressed: true)
+        sendMouseButton(2, pressed: true)
     }
-    override func rightMouseUp(with event: NSEvent) { core?.sendMouseButton(2, pressed: false) }
+    override func rightMouseUp(with event: NSEvent) { sendMouseButton(2, pressed: false) }
     override func otherMouseDown(with event: NSEvent) {
         onMouseInteraction?()
+        window?.makeFirstResponder(self)
         reconcileModifiers(with: event.modifierFlags)
         let btn: UInt8 = event.buttonNumber == 2 ? 3 : (event.buttonNumber == 3 ? 4 : 5)
-        core?.sendMouseButton(btn, pressed: true)
+        sendMouseButton(btn, pressed: true)
     }
     override func otherMouseUp(with event: NSEvent) {
         let btn: UInt8 = event.buttonNumber == 2 ? 3 : (event.buttonNumber == 3 ? 4 : 5)
-        core?.sendMouseButton(btn, pressed: false)
+        sendMouseButton(btn, pressed: false)
     }
 
     override func scrollWheel(with event: NSEvent) {
