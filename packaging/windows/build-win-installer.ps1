@@ -1,5 +1,5 @@
 param(
-    [string]$AppVersion = "0.2.4",
+    [string]$AppVersion = "0.3.0",
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path,
     [string]$HostExePath = "",
     [string]$DriversRoot = "",

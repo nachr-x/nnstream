@@ -4,6 +4,28 @@
 
 All notable changes to `nnStream` are documented in this file.
 
+## [0.3.0] - 2026-12-13
+
+### Added & Improved
+- **Virtual Audio Routing (Host Mute & Headless Fallback)**:
+  - Added per-device **Mute Host Speakers** support by routing Windows default playback to an installed virtual audio device during streaming, with crash-safe automatic restoration on disconnect or host reboot.
+  - Automatically falls back to a virtual audio endpoint on headless or exclusive virtual-display sessions without physical speakers, and dynamically follows active Windows default playback device changes mid-stream.
+- **Custom ZakoVDD Resolutions (`SETMODES`)**:
+  - Dynamically registers custom resolutions (such as MacBook 16:10 `2560×1600`, `1728×1116`, or ultrawide ratios) with ZakoVDD at connect time instead of falling back to `1920×1080`.
+- **macOS Audio Output Hot-Swap & Anti-Crackle Buffering**:
+  - Added live CoreAudio default output device, sample-rate, and channel-layout change monitoring so switching between AirPods and speakers mid-stream recovers seamlessly without reconnecting.
+  - Added Bluetooth-aware adaptive audio buffering (`35 ms` minimum floor for Bluetooth / AirPods, `25 ms` floor for wired speakers) and held playback sequence numbers across transient underruns to eliminate wired LAN audio crackle.
+- **WAN/VPN Resilience & 4K/5K 120Hz High-Bitrate Pacing**:
+  - Added adaptive audio jitter buffering, WAN/VPN-safe MTU sizing, and smooth UDP video pacing for lower-bitrate WAN/VPN links.
+  - Bounded high-bitrate LAN UDP pacing within an 80% frame budget (up to `900 Mbps` burst cap), flushed stale send-queue backlogs in one shot without chained IDRs, lowered host IDR deduplication to `80 ms`, and reset client IDR cooldown upon clean recovery to eliminate multi-frame stalls at 4K/5K 120Hz.
+- **Windows Host Priority Boosting**:
+  - Elevated `nnstream-host` process CPU priority (`HIGH`), WDDM GPU scheduling priority (`REALTIME`, fallback `HIGH`), DXGI GPU thread priority (`7`), and MMCSS `AVRT_PRIORITY_HIGH` on capture and sender threads for smoother streaming under heavy 3D GPU load.
+
+### Fixed
+- **Automatic Stale-Session Reclamation**: Added host-side dead-link watchdog (TCP/UDP inactivity detection) and stale-session preemption so clients reconnect immediately after Wi-Fi drops, network switches, or macOS sleep without restarting the Windows service.
+- **macOS Full-Screen Exit Menu Bar Flicker**: Fixed top menu bar flickering and repeated menu-pruning log spam when exiting full screen.
+- **macOS First-Mouse Click & Held-Button Release**: Enabled `acceptsFirstMouse` for immediate clicks on unfocused stream windows, made right/middle clicks acquire first responder, and automatically released held mouse buttons on focus loss, full-screen transitions, or window close.
+
 ## [0.2.4] - 2026-12-07
 
 ### Added & Improved
