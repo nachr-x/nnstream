@@ -638,16 +638,7 @@ struct HomeSetupView: View {
                     hairlineDivider
 
                     // Row 3: Target Bitrate
-                    settingRow(icon: "waveform.path.ecg", label: l10n.labelTargetBitrate) {
-                        HStack(spacing: 12) {
-                            Slider(value: $session.bitrateMbps, in: 20...300, step: 10)
-                                .tint(theme.accent)
-                                .controlSize(.small)
-
-                            monospaceBadge("\(Int(session.bitrateMbps)) Mbps")
-                        }
-                        .frame(width: rightControlWidth)
-                    }
+                    bitrateSettingRow
 
                     hairlineDivider
 
@@ -694,6 +685,71 @@ struct HomeSetupView: View {
                 }
             }
         }
+    }
+
+    private var bitrateSettingRow: some View {
+        let recMbps = Int(session.recommendedBitrateMbps)
+        let showRecPill = !session.isBitrateAuto && Int(session.bitrateMbps) != recMbps
+
+        return HStack(spacing: 12) {
+            HStack(spacing: 9) {
+                Image(systemName: "waveform.path.ecg")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(theme.inkSecondary)
+                    .frame(width: 18)
+
+                Text(l10n.labelTargetBitrate)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(theme.inkPrimary)
+
+                if showRecPill {
+                    Button {
+                        appDelegate.clearTextFocus()
+                        session.enableAutoBitrate()
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(l10n.bitrateRecommendedPill(recMbps))
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .monospacedDigit()
+                        }
+                        .foregroundStyle(theme.accentBright)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            Capsule()
+                                .fill(theme.accent.opacity(theme.isDark ? 0.16 : 0.10))
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(theme.accentBright.opacity(0.32), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                }
+            }
+
+            Spacer(minLength: 12)
+
+            HStack(spacing: 12) {
+                Slider(
+                    value: Binding(
+                        get: { session.bitrateMbps },
+                        set: { session.setUserBitrateMbps($0) }
+                    ),
+                    in: 20...300,
+                    step: 10
+                )
+                .tint(theme.accent)
+                .controlSize(.small)
+
+                monospaceBadge("\(Int(session.bitrateMbps)) Mbps")
+            }
+            .frame(width: rightControlWidth)
+        }
+        .padding(.vertical, 9)
     }
 
     private func settingRow<Control: View>(

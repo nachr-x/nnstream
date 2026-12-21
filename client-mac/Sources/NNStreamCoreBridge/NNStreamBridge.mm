@@ -1,4 +1,5 @@
 #import "NNStreamBridge.h"
+#import <SystemConfiguration/SystemConfiguration.h>
 
 #include "nnstream/protocol.hpp"
 #include "nnstream/stats.hpp"
@@ -247,6 +248,86 @@ uint16_t QueryLocalInterfaceMtuForSocket(int connectedSockFd) {
     }
     freeifaddrs(ifaddr);
     return resultMtu;
+}
+
+NNRouteInterfaceKind ClassifyInterfaceName(const char *ifName) {
+    if (!ifName || ifName[0] == '\0') {
+        return NNRouteInterfaceKindUnknown;
+    }
+    if (std::strncmp(ifName, "lo", 2) == 0) {
+        return NNRouteInterfaceKindLoopback;
+    }
+    if (std::strncmp(ifName, "utun", 4) == 0 ||
+        std::strncmp(ifName, "tun", 3) == 0 ||
+        std::strncmp(ifName, "tap", 3) == 0 ||
+        std::strncmp(ifName, "ipsec", 5) == 0 ||
+        std::strncmp(ifName, "ppp", 3) == 0 ||
+        std::strncmp(ifName, "wg", 2) == 0 ||
+        std::strncmp(ifName, "gif", 3) == 0 ||
+        std::strncmp(ifName, "stf", 3) == 0) {
+        return NNRouteInterfaceKindTunnel;
+    }
+
+    CFArrayRef ifaces = SCNetworkInterfaceCopyAll();
+    if (!ifaces) {
+        return NNRouteInterfaceKindUnknown;
+    }
+
+    NNRouteInterfaceKind kind = NNRouteInterfaceKindUnknown;
+    CFStringRef targetName = CFStringCreateWithCString(kCFAllocatorDefault, ifName, kCFStringEncodingUTF8);
+    if (targetName) {
+        const CFIndex count = CFArrayGetCount(ifaces);
+        for (CFIndex i = 0; i < count; ++i) {
+            auto iface = static_cast<SCNetworkInterfaceRef>(CFArrayGetValueAtIndex(ifaces, i));
+            if (!iface) continue;
+            CFStringRef bsdName = SCNetworkInterfaceGetBSDName(iface);
+            if (!bsdName || CFStringCompare(bsdName, targetName, 0) != kCFCompareEqualTo) {
+                continue;
+            }
+            CFStringRef ifaceType = SCNetworkInterfaceGetInterfaceType(iface);
+            if (ifaceType) {
+                if (CFEqual(ifaceType, kSCNetworkInterfaceTypeIEEE80211)) {
+                    kind = NNRouteInterfaceKindWiFi;
+                } else if (CFEqual(ifaceType, kSCNetworkInterfaceTypeEthernet) ||
+                           CFEqual(ifaceType, kSCNetworkInterfaceTypeBond) ||
+                           CFEqual(ifaceType, CFSTR("Bridge"))) {
+                    kind = NNRouteInterfaceKindEthernet;
+                }
+            }
+            break;
+        }
+        CFRelease(targetName);
+    }
+    CFRelease(ifaces);
+    return kind;
+}
+
+NNRouteInterfaceKind QueryRouteKindForConnectedSocket(int connectedSockFd) {
+    if (connectedSockFd < 0) return NNRouteInterfaceKindUnknown;
+    sockaddr_in localAddr{};
+    socklen_t localLen = sizeof(localAddr);
+    if (getsockname(connectedSockFd, reinterpret_cast<sockaddr *>(&localAddr), &localLen) != 0) {
+        return NNRouteInterfaceKindUnknown;
+    }
+
+    struct ifaddrs *ifaddr = nullptr;
+    if (getifaddrs(&ifaddr) != 0 || !ifaddr) {
+        return NNRouteInterfaceKindUnknown;
+    }
+
+    NNRouteInterfaceKind result = NNRouteInterfaceKindUnknown;
+    for (struct ifaddrs *ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || !ifa->ifa_name || ifa->ifa_addr->sa_family != AF_INET) {
+            continue;
+        }
+        const auto *sa = reinterpret_cast<const sockaddr_in *>(ifa->ifa_addr);
+        if (sa->sin_addr.s_addr == localAddr.sin_addr.s_addr) {
+            result = ClassifyInterfaceName(ifa->ifa_name);
+            break;
+        }
+    }
+    freeifaddrs(ifaddr);
+    return result;
 }
 
 nn::proto::StreamConfig ToProtoConfig(const NNStreamConfigC &c, uint16_t clientMtu) {
@@ -1450,26 +1531,57 @@ static NSString *LocText(NSString *zh, NSString *en) {
     return YES;
 }
 
-+ (NNHostProbeStatus)probeHost:(NSString *)host
-                     mediaPort:(uint16_t)mediaPort
-                     timeoutMs:(int)timeoutMs {
++ (NNRouteInterfaceKind)routeKindForHost:(NSString *)host {
     const char *hostStr = [host UTF8String];
     sockaddr_in udpAddr{};
-    if (!ResolveIpv4Address(hostStr, mediaPort, udpAddr)) {
-        return NNHostProbeStatusUnreachable;
+    if (!ResolveIpv4Address(hostStr, 48991, udpAddr)) {
+        return NNRouteInterfaceKindUnknown;
     }
 
     int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (fd < 0) {
-        return NNHostProbeStatusUnreachable;
+        return NNRouteInterfaceKindUnknown;
+    }
+    NNRouteInterfaceKind kind = NNRouteInterfaceKindUnknown;
+    if (connect(fd, reinterpret_cast<const sockaddr *>(&udpAddr), sizeof(udpAddr)) == 0) {
+        kind = QueryRouteKindForConnectedSocket(fd);
+    }
+    close(fd);
+    return kind;
+}
+
++ (NNHostProbeStatus)probeHost:(NSString *)host
+                     mediaPort:(uint16_t)mediaPort
+                     timeoutMs:(int)timeoutMs {
+    return [self probeHostDetails:host mediaPort:mediaPort timeoutMs:timeoutMs].status;
+}
+
++ (NNHostProbeResultC)probeHostDetails:(NSString *)host
+                             mediaPort:(uint16_t)mediaPort
+                             timeoutMs:(int)timeoutMs {
+    NNHostProbeResultC result{};
+    result.status = NNHostProbeStatusUnreachable;
+    result.routeKind = NNRouteInterfaceKindUnknown;
+    result.rttMs = -1.0;
+
+    const char *hostStr = [host UTF8String];
+    sockaddr_in udpAddr{};
+    if (!ResolveIpv4Address(hostStr, mediaPort, udpAddr)) {
+        return result;
+    }
+
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) {
+        return result;
     }
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 
     if (connect(fd, reinterpret_cast<const sockaddr *>(&udpAddr), sizeof(udpAddr)) < 0) {
         close(fd);
-        return NNHostProbeStatusUnreachable;
+        return result;
     }
+    result.routeKind = QueryRouteKindForConnectedSocket(fd);
 
     auto sendProbePing = [fd](uint32_t seq, int &outErr) -> bool {
         uint8_t pkt[sizeof(nn::proto::UdpHeader) + sizeof(nn::proto::PingPacket)]{};
@@ -1495,7 +1607,7 @@ static NSString *LocText(NSString *zh, NSString *en) {
         return false;
     };
 
-    auto waitForPong = [fd](uint32_t seqA, uint32_t seqB, int waitMs) -> NNHostProbeStatus {
+    auto waitForPong = [fd](uint32_t seqA, uint32_t seqB, int waitMs, double &outRttMs) -> NNHostProbeStatus {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs);
         while (true) {
             const auto now = std::chrono::steady_clock::now();
@@ -1545,6 +1657,13 @@ static NSString *LocText(NSString *zh, NSString *en) {
                 if (rh.magic == nn::proto::kMagic &&
                     rh.packet_type == static_cast<uint8_t>(nn::proto::UdpPacketType::Pong) &&
                     (rpp.seq == seqA || rpp.seq == seqB)) {
+                    const uint64_t nowUs = NowMicros();
+                    if (nowUs >= rpp.client_send_ts_us) {
+                        const double rtt = static_cast<double>(nowUs - rpp.client_send_ts_us) / 1000.0;
+                        if (rtt >= 0.0 && rtt < 10000.0) {
+                            outRttMs = rtt;
+                        }
+                    }
                     return NNHostProbeStatusServiceReady;
                 }
             }
@@ -1559,21 +1678,26 @@ static NSString *LocText(NSString *zh, NSString *en) {
     int sendErr = 0;
     if (!sendProbePing(seq1, sendErr)) {
         close(fd);
-        return (sendErr == ECONNREFUSED) ? NNHostProbeStatusNetworkAlivePortClosed : NNHostProbeStatusUnreachable;
+        result.status = (sendErr == ECONNREFUSED) ? NNHostProbeStatusNetworkAlivePortClosed : NNHostProbeStatusUnreachable;
+        return result;
     }
 
-    NNHostProbeStatus status = waitForPong(seq1, seq1, firstWaitMs);
+    double rttMs = -1.0;
+    NNHostProbeStatus status = waitForPong(seq1, seq1, firstWaitMs, rttMs);
     if (status == NNHostProbeStatusUnreachable && secondWaitMs > 0) {
         const uint32_t seq2 = gProbeSeq.fetch_add(1);
         if (!sendProbePing(seq2, sendErr)) {
             close(fd);
-            return (sendErr == ECONNREFUSED) ? NNHostProbeStatusNetworkAlivePortClosed : NNHostProbeStatusUnreachable;
+            result.status = (sendErr == ECONNREFUSED) ? NNHostProbeStatusNetworkAlivePortClosed : NNHostProbeStatusUnreachable;
+            return result;
         }
-        status = waitForPong(seq1, seq2, secondWaitMs);
+        status = waitForPong(seq1, seq2, secondWaitMs, rttMs);
     }
 
     close(fd);
-    return status;
+    result.status = status;
+    result.rttMs = (status == NNHostProbeStatusServiceReady) ? rttMs : -1.0;
+    return result;
 }
 
 - (void)sendMouseAbsX:(uint16_t)normX y:(uint16_t)normY {

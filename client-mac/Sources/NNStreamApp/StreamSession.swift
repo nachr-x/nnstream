@@ -112,6 +112,7 @@ enum DevicePresence: Equatable {
 final class StreamSession: ObservableObject {
     private var isLoadingPreferences = true
     private var isSwitchingDevice = false
+    private var isApplyingRecommendedBitrate = false
 
     // Saved devices (persisted as JSON in UserDefaults)
     @Published var devices: [DeviceProfile] = []
@@ -142,25 +143,43 @@ final class StreamSession: ObservableObject {
         didSet { syncCurrentDeviceFromSession() }
     }
     @Published var resolutionPreset: ResolutionPreset = .uhd4K {
-        didSet { syncCurrentDeviceFromSession() }
+        didSet {
+            applyRecommendedBitrateIfAuto()
+            syncCurrentDeviceFromSession()
+        }
     }
     @Published var customWidth: Int = 3840 {
-        didSet { syncCurrentDeviceFromSession() }
+        didSet {
+            applyRecommendedBitrateIfAuto()
+            syncCurrentDeviceFromSession()
+        }
     }
     @Published var customHeight: Int = 2160 {
-        didSet { syncCurrentDeviceFromSession() }
+        didSet {
+            applyRecommendedBitrateIfAuto()
+            syncCurrentDeviceFromSession()
+        }
     }
     @Published var targetFps: Int = 120 {
-        didSet { syncCurrentDeviceFromSession() }
+        didSet {
+            applyRecommendedBitrateIfAuto()
+            syncCurrentDeviceFromSession()
+        }
     }
     @Published var bitrateMbps: Double = 200 {
+        didSet { syncCurrentDeviceFromSession() }
+    }
+    @Published var isBitrateAuto: Bool = true {
         didSet { syncCurrentDeviceFromSession() }
     }
     @Published var fecPercent: Int = 10 {
         didSet { syncCurrentDeviceFromSession() }
     }
     @Published var hdrEnabled: Bool = true {
-        didSet { syncCurrentDeviceFromSession() }
+        didSet {
+            applyRecommendedBitrateIfAuto()
+            syncCurrentDeviceFromSession()
+        }
     }
     @Published var brightnessScale: Double = 1.0 {
         didSet { syncCurrentDeviceFromSession() }
@@ -205,6 +224,7 @@ final class StreamSession: ObservableObject {
     @Published var hostHasVirtualAudio: Bool = false
     @Published var wakePhasesByDevice: [UUID: WakePhase] = [:]
     @Published var devicePresenceByDevice: [UUID: DevicePresence] = [:]
+    @Published var deviceNetworkTierByDevice: [UUID: StreamNetworkTier] = [:]
     @Published var pendingPowerActionByDevice: [UUID: NNPowerAction] = [:]
     @Published var relativeMouseActive: Bool = false
     @Published var showStatsPopover: Bool = false
@@ -226,6 +246,7 @@ final class StreamSession: ObservableObject {
     private var connectAttemptId: UInt64 = 0
     private var wakeAttemptIdsByDevice: [UUID: UInt64] = [:]
     private var wakeTasksByDevice: [UUID: Task<Void, Never>] = [:]
+    private var deviceNetworkInfoByDevice: [UUID: DeviceNetworkInfo] = [:]
     private var presenceMissCountByDevice: [UUID: Int] = [:]
     private var presenceTask: Task<Void, Never>?
     private var presenceGeneration: UInt64 = 0
@@ -240,6 +261,51 @@ final class StreamSession: ObservableObject {
 
     var selectedDevice: DeviceProfile? {
         devices.first(where: { $0.id == selectedDeviceId })
+    }
+
+    var selectedNetworkTier: StreamNetworkTier {
+        deviceNetworkTierByDevice[selectedDeviceId]
+            ?? StreamNetworkTier.classify(
+                host: hostAddress.trimmingCharacters(in: .whitespacesAndNewlines),
+                routeKind: .unknown,
+                minRttMs: nil
+            )
+    }
+
+    var recommendedBitrateMbps: Double {
+        let (w, h) = effectiveDimensions
+        return DeviceProfile.recommendedBitrateMbps(
+            width: Int(w),
+            height: Int(h),
+            fps: targetFps,
+            hdrEnabled: hdrEnabled,
+            tier: selectedNetworkTier
+        )
+    }
+
+    func applyRecommendedBitrateIfAuto() {
+        guard !isLoadingPreferences && !isSwitchingDevice && isBitrateAuto else { return }
+        let target = recommendedBitrateMbps
+        if bitrateMbps != target {
+            isApplyingRecommendedBitrate = true
+            defer { isApplyingRecommendedBitrate = false }
+            bitrateMbps = target
+        }
+    }
+
+    func setUserBitrateMbps(_ newValue: Double) {
+        let snapped = max(20.0, min(300.0, (newValue / 10.0).rounded() * 10.0))
+        if isBitrateAuto {
+            isBitrateAuto = false
+        }
+        if bitrateMbps != snapped {
+            bitrateMbps = snapped
+        }
+    }
+
+    func enableAutoBitrate() {
+        isBitrateAuto = true
+        applyRecommendedBitrateIfAuto()
     }
 
     func wakePhase(for deviceId: UUID) -> WakePhase {
@@ -335,6 +401,7 @@ final class StreamSession: ObservableObject {
         customHeight = device.customHeight
         targetFps = device.targetFps
         bitrateMbps = device.bitrateMbps
+        isBitrateAuto = device.isBitrateAuto
         fecPercent = device.fecPercent
         hdrEnabled = device.hdrEnabled
         brightnessScale = device.brightnessScale
@@ -362,6 +429,7 @@ final class StreamSession: ObservableObject {
             customHeight: customHeight,
             targetFps: targetFps,
             bitrateMbps: bitrateMbps,
+            isBitrateAuto: isBitrateAuto,
             fecPercent: fecPercent,
             hdrEnabled: hdrEnabled,
             brightnessScale: brightnessScale,
@@ -378,6 +446,8 @@ final class StreamSession: ObservableObject {
             saveDevices()
             if hostChanged {
                 devicePresenceByDevice.removeValue(forKey: current.id)
+                deviceNetworkInfoByDevice.removeValue(forKey: current.id)
+                deviceNetworkTierByDevice.removeValue(forKey: current.id)
                 presenceMissCountByDevice.removeValue(forKey: current.id)
                 scheduleHostEditPresenceRefresh()
             }
@@ -482,6 +552,9 @@ final class StreamSession: ObservableObject {
         selectedDeviceId = id
         saveSelectedDeviceId()
         applyDeviceToSession(device)
+        if isBitrateAuto {
+            applyRecommendedBitrateIfAuto()
+        }
         statusMessage = l10n.statusNotConnected
     }
 
@@ -520,6 +593,8 @@ final class StreamSession: ObservableObject {
         guard let idx = devices.firstIndex(where: { $0.id == id }) else { return }
         stopWakeMonitoring(for: id, clearStatus: true)
         devicePresenceByDevice.removeValue(forKey: id)
+        deviceNetworkInfoByDevice.removeValue(forKey: id)
+        deviceNetworkTierByDevice.removeValue(forKey: id)
         presenceMissCountByDevice.removeValue(forKey: id)
         devices.remove(at: idx)
         if selectedDeviceId == id {
@@ -621,20 +696,20 @@ final class StreamSession: ObservableObject {
                 }
 
                 if !targets.isEmpty {
-                    let results: [(UUID, String, NNHostProbeStatus)] = await withTaskGroup(
-                        of: (UUID, String, NNHostProbeStatus).self
+                    let results: [(UUID, String, NNHostProbeResultC)] = await withTaskGroup(
+                        of: (UUID, String, NNHostProbeResultC).self
                     ) { group in
                         for (id, host) in targets {
                             group.addTask {
                                 await withCheckedContinuation { continuation in
                                     DispatchQueue.global(qos: .utility).async {
-                                        let status = NNStreamClientCore.probeHost(host, mediaPort: 48991, timeoutMs: 700)
-                                        continuation.resume(returning: (id, host, status))
+                                        let probe = NNStreamClientCore.probeHostDetails(host, mediaPort: 48991, timeoutMs: 700)
+                                        continuation.resume(returning: (id, host, probe))
                                     }
                                 }
                             }
                         }
-                        var collected: [(UUID, String, NNHostProbeStatus)] = []
+                        var collected: [(UUID, String, NNHostProbeResultC)] = []
                         for await item in group {
                             collected.append(item)
                         }
@@ -649,14 +724,34 @@ final class StreamSession: ObservableObject {
                         return
                     }
 
-                    for (id, probedHost, status) in results {
+                    for (id, probedHost, probe) in results {
                         guard let currentDevice = self.devices.first(where: { $0.id == id }),
                               currentDevice.trimmedHost == probedHost,
                               !self.wakePhase(for: id).isInProgress else {
                             continue
                         }
 
-                        if status == .serviceReady {
+                        let oldInfo = self.deviceNetworkInfoByDevice[id] ?? DeviceNetworkInfo()
+                        let oldTier = oldInfo.tier(forHost: probedHost)
+                        var updatedInfo = oldInfo
+                        if probe.routeKind != .unknown {
+                            updatedInfo.routeKind = probe.routeKind
+                        }
+                        if probe.status == .serviceReady && probe.rttMs >= 0.0 {
+                            updatedInfo.appendRttSample(probe.rttMs)
+                        }
+                        if updatedInfo != oldInfo {
+                            self.deviceNetworkInfoByDevice[id] = updatedInfo
+                            let newTier = updatedInfo.tier(forHost: probedHost)
+                            if self.deviceNetworkTierByDevice[id] != newTier {
+                                self.deviceNetworkTierByDevice[id] = newTier
+                            }
+                            if id == self.selectedDeviceId && newTier != oldTier && self.isBitrateAuto {
+                                self.applyRecommendedBitrateIfAuto()
+                            }
+                        }
+
+                        if probe.status == .serviceReady {
                             self.presenceMissCountByDevice[id] = 0
                             if self.devicePresenceByDevice[id] != .online {
                                 self.devicePresenceByDevice[id] = .online

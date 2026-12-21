@@ -34,7 +34,8 @@ let package = Package(
                 .unsafeFlags(["-O2"])
             ],
             linkerSettings: [
-                .linkedLibrary("c++")
+                .linkedLibrary("c++"),
+                .linkedFramework("SystemConfiguration")
             ]
         ),
         .executableTarget(

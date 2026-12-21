@@ -1,4 +1,90 @@
 import Foundation
+import NNStreamCoreBridge
+
+enum StreamNetworkTier: Equatable {
+    case wiredLan
+    case wifiLan
+    case wanOrVpn
+
+    private static func isPrivateOrLocalIpv4(_ host: String) -> Bool? {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var octets: [UInt8] = []
+        octets.reserveCapacity(4)
+        for p in parts {
+            guard let v = UInt8(p) else { return nil }
+            octets.append(v)
+        }
+        let a = octets[0], b = octets[1]
+        if a == 10 { return true }
+        if a == 172 && (16...31).contains(b) { return true }
+        if a == 192 && b == 168 { return true }
+        if a == 169 && b == 254 { return true }
+        if a == 127 { return true }
+        // CGNAT / Tailscale (100.64.0.0/10) is treated as non-LAN unless wired + ultra-low RTT.
+        if a == 100 && (64...127).contains(b) { return false }
+        return false
+    }
+
+    static func classify(host: String, routeKind: NNRouteInterfaceKind, minRttMs: Double?) -> StreamNetworkTier {
+        if routeKind == .tunnel {
+            return .wanOrVpn
+        }
+        let ipClass = isPrivateOrLocalIpv4(host)
+        if ipClass == false {
+            if let rtt = minRttMs, routeKind == .ethernet && rtt < 5.0 {
+                return .wiredLan
+            }
+            return .wanOrVpn
+        }
+
+        if let rtt = minRttMs {
+            if rtt >= 20.0 {
+                return .wanOrVpn
+            }
+            switch routeKind {
+            case .wiFi:
+                return .wifiLan
+            case .ethernet, .loopback:
+                return rtt >= 8.0 ? .wifiLan : .wiredLan
+            default:
+                return rtt < 5.0 ? .wiredLan : .wifiLan
+            }
+        }
+
+        switch routeKind {
+        case .wiFi:
+            return .wifiLan
+        case .tunnel:
+            return .wanOrVpn
+        default:
+            return .wiredLan
+        }
+    }
+}
+
+struct DeviceNetworkInfo: Equatable {
+    var routeKind: NNRouteInterfaceKind = .unknown
+    var recentRttSamplesMs: [Double] = []
+
+    var minRttMs: Double? {
+        recentRttSamplesMs.min()
+    }
+
+    mutating func appendRttSample(_ rttMs: Double) {
+        guard rttMs >= 0.0 && rttMs < 10000.0 else { return }
+        recentRttSamplesMs.append(rttMs)
+        if recentRttSamplesMs.count > 3 {
+            recentRttSamplesMs.removeFirst(recentRttSamplesMs.count - 3)
+        }
+    }
+
+    func tier(forHost host: String) -> StreamNetworkTier {
+        StreamNetworkTier.classify(host: host, routeKind: routeKind, minRttMs: minRttMs)
+    }
+}
 
 struct DeviceProfile: Identifiable, Codable, Equatable {
     static let validFpsOptions: Set<Int> = [30, 60, 90, 120, 144]
@@ -14,6 +100,7 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
     var customHeight: Int
     var targetFps: Int
     var bitrateMbps: Double
+    var isBitrateAuto: Bool
     var fecPercent: Int
     var hdrEnabled: Bool
     var brightnessScale: Double
@@ -35,6 +122,7 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
         customHeight: Int = 2160,
         targetFps: Int = 120,
         bitrateMbps: Double = 200.0,
+        isBitrateAuto: Bool = true,
         fecPercent: Int = 10,
         hdrEnabled: Bool = true,
         brightnessScale: Double = 1.0,
@@ -55,6 +143,7 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
         self.customHeight = customHeight
         self.targetFps = targetFps
         self.bitrateMbps = bitrateMbps
+        self.isBitrateAuto = isBitrateAuto
         self.fecPercent = fecPercent
         self.hdrEnabled = hdrEnabled
         self.brightnessScale = brightnessScale
@@ -79,6 +168,8 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
         customHeight = try container.decodeIfPresent(Int.self, forKey: .customHeight) ?? 2160
         targetFps = try container.decodeIfPresent(Int.self, forKey: .targetFps) ?? 120
         bitrateMbps = try container.decodeIfPresent(Double.self, forKey: .bitrateMbps) ?? 200.0
+        // Legacy profiles without isBitrateAuto keep their saved manual bitrate untouched.
+        isBitrateAuto = try container.decodeIfPresent(Bool.self, forKey: .isBitrateAuto) ?? false
         fecPercent = try container.decodeIfPresent(Int.self, forKey: .fecPercent) ?? 10
         hdrEnabled = try container.decodeIfPresent(Bool.self, forKey: .hdrEnabled) ?? true
         brightnessScale = try container.decodeIfPresent(Double.self, forKey: .brightnessScale) ?? 1.0
@@ -91,8 +182,36 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
         sanitize()
     }
 
+    static func recommendedBitrateMbps(
+        width: Int,
+        height: Int,
+        fps: Int,
+        hdrEnabled: Bool,
+        tier: StreamNetworkTier
+    ) -> Double {
+        let mp = max(0.3, Double(max(640, width) * max(480, height)) / 1_000_000.0)
+        let safeFps = max(30, fps)
+        var raw = 22.5 * pow(mp, 0.80) * pow(Double(safeFps) / 60.0, 0.68)
+        if !hdrEnabled {
+            raw *= 0.85
+        }
+        let cap: Double
+        switch tier {
+        case .wiredLan:
+            cap = 300.0
+        case .wifiLan:
+            raw *= 0.60
+            cap = 120.0
+        case .wanOrVpn:
+            raw *= 0.25
+            cap = 50.0
+        }
+        let snapped = (raw / 10.0).rounded() * 10.0
+        return max(20.0, min(cap, snapped))
+    }
+
     static func makeDefault(name: String = "", host: String = "") -> DeviceProfile {
-        DeviceProfile(name: name, host: host)
+        DeviceProfile(name: name, host: host, bitrateMbps: recommendedBitrateMbps(width: 3840, height: 2160, fps: 120, hdrEnabled: true, tier: .wiredLan), isBitrateAuto: true)
     }
 
     mutating func sanitize() {

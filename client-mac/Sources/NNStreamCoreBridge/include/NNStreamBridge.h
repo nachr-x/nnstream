@@ -46,6 +46,20 @@ typedef NS_ENUM(NSInteger, NNHostProbeStatus) {
     NNHostProbeStatusServiceReady = 2,
 };
 
+typedef NS_ENUM(NSInteger, NNRouteInterfaceKind) {
+    NNRouteInterfaceKindUnknown = 0,
+    NNRouteInterfaceKindEthernet = 1,
+    NNRouteInterfaceKindWiFi = 2,
+    NNRouteInterfaceKindTunnel = 3,
+    NNRouteInterfaceKindLoopback = 4,
+};
+
+typedef struct {
+    NNHostProbeStatus status;
+    NNRouteInterfaceKind routeKind;
+    double rttMs; // < 0 when unavailable
+} NNHostProbeResultC;
+
 typedef NS_ENUM(uint8_t, NNPowerAction) {
     NNPowerActionShutdown = 1,
     NNPowerActionRestart = 2,
@@ -133,6 +147,10 @@ typedef void (^NNDiagnosticLogHandler)(NSString *message);
 + (NNHostProbeStatus)probeHost:(NSString *)host
                      mediaPort:(uint16_t)mediaPort
                      timeoutMs:(int)timeoutMs;
++ (NNHostProbeResultC)probeHostDetails:(NSString *)host
+                             mediaPort:(uint16_t)mediaPort
+                             timeoutMs:(int)timeoutMs;
++ (NNRouteInterfaceKind)routeKindForHost:(NSString *)host;
 
 // High-priority UDP input senders (non-blocking)
 - (void)sendMouseAbsX:(uint16_t)normX y:(uint16_t)normY;

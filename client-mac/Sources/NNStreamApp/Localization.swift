@@ -365,4 +365,9 @@ struct L10n {
     }
     var editorShortcutHint: String { t("Esc 取消 · ⌘↵ 保存", "Esc Cancel · ⌘↵ Save") }
     var editorSaveButton: String { t("保存更改", "Save Changes") }
+
+    // Smart Bitrate Recommendation
+    func bitrateRecommendedPill(_ mbps: Int) -> String {
+        isChinese ? "推荐 \(mbps)M" : "Rec \(mbps)M"
+    }
 }
