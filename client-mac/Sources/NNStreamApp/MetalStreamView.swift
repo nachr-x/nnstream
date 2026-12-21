@@ -185,6 +185,8 @@ final class MetalStreamNSView: NSView {
     private var lastAppliedCursorScale: CGFloat = 0
     private var videoWidth: Int = 0
     private var videoHeight: Int = 0
+    private var lastRenderedVideoWidth: Int = 0
+    private var lastRenderedVideoHeight: Int = 0
 
     override init(frame frameRect: NSRect) {
         guard let dev = MTLCreateSystemDefaultDevice(),
@@ -209,7 +211,8 @@ final class MetalStreamNSView: NSView {
         metalLayer.wantsExtendedDynamicRangeContent = true
         metalLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
         metalLayer.framebufferOnly = true
-        metalLayer.maximumDrawableCount = 2
+        metalLayer.isOpaque = true
+        metalLayer.maximumDrawableCount = 3
         metalLayer.displaySyncEnabled = true
         layer = metalLayer
 
@@ -411,10 +414,20 @@ final class MetalStreamNSView: NSView {
     private func updateDrawableSize() {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         metalLayer.contentsScale = scale
-        metalLayer.drawableSize = CGSize(
-            width: max(1, bounds.width * scale),
-            height: max(1, bounds.height * scale)
-        )
+        let winPxW = max(1, bounds.width * scale)
+        let winPxH = max(1, bounds.height * scale)
+        let targetSize: CGSize
+        if videoWidth > 0 && videoHeight > 0 {
+            let downscale = min(1.0, max(CGFloat(videoWidth) / winPxW, CGFloat(videoHeight) / winPxH))
+            let targetW = max(1, (winPxW * downscale).rounded())
+            let targetH = max(1, (winPxH * downscale).rounded())
+            targetSize = CGSize(width: targetW, height: targetH)
+        } else {
+            targetSize = CGSize(width: winPxW.rounded(), height: winPxH.rounded())
+        }
+        if metalLayer.drawableSize != targetSize {
+            metalLayer.drawableSize = targetSize
+        }
         refreshScaledCursorIfNeeded()
     }
 
@@ -450,66 +463,98 @@ final class MetalStreamNSView: NSView {
     }
 
     private func renderLatestFrame() {
-        frameLock.lock()
-        let pixelBuffer = pendingPixelBuffer
-        let hdr10 = pendingHdr10
-        pendingPixelBuffer = nil
-        renderScheduled = false
-        frameLock.unlock()
+        while true {
+            frameLock.lock()
+            if pendingPixelBuffer == nil {
+                renderScheduled = false
+                frameLock.unlock()
+                return
+            }
+            frameLock.unlock()
 
-        guard let pb = pixelBuffer,
-              let cache = textureCache,
-              let drawable = metalLayer.nextDrawable() else { return }
+            let shouldContinue: Bool = autoreleasepool {
+                guard let cache = textureCache,
+                      let drawable = metalLayer.nextDrawable() else {
+                    frameLock.lock()
+                    pendingPixelBuffer = nil
+                    renderScheduled = false
+                    frameLock.unlock()
+                    return false
+                }
 
-        let yW = CVPixelBufferGetWidthOfPlane(pb, 0)
-        let yH = CVPixelBufferGetHeightOfPlane(pb, 0)
-        let uvW = CVPixelBufferGetWidthOfPlane(pb, 1)
-        let uvH = CVPixelBufferGetHeightOfPlane(pb, 1)
-        if yW != videoWidth || yH != videoHeight {
-            videoWidth = yW
-            videoHeight = yH
-            DispatchQueue.main.async { [weak self] in
-                self?.refreshScaledCursorIfNeeded()
+                // Claim the freshest decoded frame AFTER nextDrawable() returns so any frames
+                // arriving while waiting for VSync supersede stale ones without extra queuing.
+                frameLock.lock()
+                let pixelBuffer = pendingPixelBuffer
+                let hdr10 = pendingHdr10
+                pendingPixelBuffer = nil
+                frameLock.unlock()
+
+                guard let pb = pixelBuffer else {
+                    return true
+                }
+
+                let yW = CVPixelBufferGetWidthOfPlane(pb, 0)
+                let yH = CVPixelBufferGetHeightOfPlane(pb, 0)
+                let uvW = CVPixelBufferGetWidthOfPlane(pb, 1)
+                let uvH = CVPixelBufferGetHeightOfPlane(pb, 1)
+                if yW != lastRenderedVideoWidth || yH != lastRenderedVideoHeight {
+                    lastRenderedVideoWidth = yW
+                    lastRenderedVideoHeight = yH
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self = self else { return }
+                        self.videoWidth = yW
+                        self.videoHeight = yH
+                        self.updateDrawableSize()
+                    }
+                }
+
+                let yFmt: MTLPixelFormat = hdr10 ? .r16Unorm : .r8Unorm
+                let uvFmt: MTLPixelFormat = hdr10 ? .rg16Unorm : .rg8Unorm
+
+                var yTexRef: CVMetalTexture?
+                var uvTexRef: CVMetalTexture?
+                guard CVMetalTextureCacheCreateTextureFromImage(
+                        kCFAllocatorDefault, cache, pb, nil, yFmt, yW, yH, 0, &yTexRef) == kCVReturnSuccess,
+                      CVMetalTextureCacheCreateTextureFromImage(
+                        kCFAllocatorDefault, cache, pb, nil, uvFmt, uvW, uvH, 1, &uvTexRef) == kCVReturnSuccess,
+                      let yTex = yTexRef.flatMap({ CVMetalTextureGetTexture($0) }),
+                      let uvTex = uvTexRef.flatMap({ CVMetalTextureGetTexture($0) }),
+                      let cmdBuf = commandQueue.makeCommandBuffer() else {
+                    return true
+                }
+
+                let rpd = MTLRenderPassDescriptor()
+                rpd.colorAttachments[0].texture = drawable.texture
+                rpd.colorAttachments[0].loadAction = .dontCare
+                rpd.colorAttachments[0].storeAction = .store
+
+                if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) {
+                    colorLock.lock()
+                    var uniforms = RenderUniformsSwift(
+                        isHdr10: hdr10 ? 1 : 0,
+                        sdrWhiteNits: sdrWhiteNits,
+                        brightnessScale: brightnessScale
+                    )
+                    colorLock.unlock()
+
+                    enc.setRenderPipelineState(pipelineState)
+                    enc.setFragmentTexture(yTex, index: 0)
+                    enc.setFragmentTexture(uvTex, index: 1)
+                    enc.setFragmentBytes(&uniforms, length: MemoryLayout<RenderUniformsSwift>.size, index: 0)
+                    enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    enc.endEncoding()
+                }
+
+                cmdBuf.present(drawable)
+                cmdBuf.commit()
+                return true
+            }
+
+            if !shouldContinue {
+                return
             }
         }
-
-        let yFmt: MTLPixelFormat = hdr10 ? .r16Unorm : .r8Unorm
-        let uvFmt: MTLPixelFormat = hdr10 ? .rg16Unorm : .rg8Unorm
-
-        var yTexRef: CVMetalTexture?
-        var uvTexRef: CVMetalTexture?
-        guard CVMetalTextureCacheCreateTextureFromImage(
-                kCFAllocatorDefault, cache, pb, nil, yFmt, yW, yH, 0, &yTexRef) == kCVReturnSuccess,
-              CVMetalTextureCacheCreateTextureFromImage(
-                kCFAllocatorDefault, cache, pb, nil, uvFmt, uvW, uvH, 1, &uvTexRef) == kCVReturnSuccess,
-              let yTex = yTexRef.flatMap({ CVMetalTextureGetTexture($0) }),
-              let uvTex = uvTexRef.flatMap({ CVMetalTextureGetTexture($0) }),
-              let cmdBuf = commandQueue.makeCommandBuffer() else { return }
-
-        let rpd = MTLRenderPassDescriptor()
-        rpd.colorAttachments[0].texture = drawable.texture
-        rpd.colorAttachments[0].loadAction = .dontCare
-        rpd.colorAttachments[0].storeAction = .store
-
-        if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) {
-            colorLock.lock()
-            var uniforms = RenderUniformsSwift(
-                isHdr10: hdr10 ? 1 : 0,
-                sdrWhiteNits: sdrWhiteNits,
-                brightnessScale: brightnessScale
-            )
-            colorLock.unlock()
-
-            enc.setRenderPipelineState(pipelineState)
-            enc.setFragmentTexture(yTex, index: 0)
-            enc.setFragmentTexture(uvTex, index: 1)
-            enc.setFragmentBytes(&uniforms, length: MemoryLayout<RenderUniformsSwift>.size, index: 0)
-            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-            enc.endEncoding()
-        }
-
-        cmdBuf.present(drawable)
-        cmdBuf.commit()
     }
 
     // MARK: - Local Zero-Latency Hardware Cursor & Relative FPS Mouse Mode
