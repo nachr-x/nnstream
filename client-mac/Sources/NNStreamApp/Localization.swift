@@ -58,6 +58,7 @@ struct L10n {
     var menuRequestIdr: String { t("强制刷新关键帧 (IDR)", "Request Keyframe (IDR)") }
     var menuClipboardSync: String { t("双向剪贴板同步", "Bidirectional Clipboard Sync") }
     var menuAutoFullScreen: String { t("连接后自动全屏", "Auto Full Screen on Connect") }
+    var menuTripleBuffering: String { t("Metal 三缓冲平滑", "Metal Triple Buffering") }
     var menuOpenLog: String { t("打开运行日志", "Open Log File") }
     var menuEnterFullScreen: String { t("进入全屏", "Enter Full Screen") }
     var menuExitFullScreen: String { t("退出全屏", "Exit Full Screen") }

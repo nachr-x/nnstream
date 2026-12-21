@@ -61,6 +61,7 @@ private enum PrefsKey {
     static let language = "nn.language"
     static let showStatsHud = "nn.showStatsHud"
     static let autoFullScreenOnConnect = "nn.autoFullScreenOnConnect"
+    static let tripleBufferingEnabled = "nn.tripleBufferingEnabled"
     static let clipboardSyncEnabled = "nn.clipboardSyncEnabled"
     static let devices = "nn.devices"
     static let selectedDeviceId = "nn.selectedDeviceId"
@@ -215,6 +216,12 @@ final class StreamSession: ObservableObject {
     @Published var autoFullScreenOnConnect: Bool = false {
         didSet { savePref(autoFullScreenOnConnect, forKey: PrefsKey.autoFullScreenOnConnect) }
     }
+    @Published var tripleBufferingEnabled: Bool = false {
+        didSet {
+            savePref(tripleBufferingEnabled, forKey: PrefsKey.tripleBufferingEnabled)
+            metalView.setTripleBufferingEnabled(tripleBufferingEnabled)
+        }
+    }
 
     // Live runtime state
     @Published var isConnected: Bool = false
@@ -365,6 +372,7 @@ final class StreamSession: ObservableObject {
         loadPreferences()
         metalView.core = core
         metalView.autoRelativeMouseEnabled = autoRelativeMouseEnabled
+        metalView.setTripleBufferingEnabled(tripleBufferingEnabled)
         metalView.onRelativeModeChanged = { [weak self] active in
             Task { @MainActor in
                 self?.relativeMouseActive = active
@@ -514,6 +522,9 @@ final class StreamSession: ObservableObject {
         }
         if defaults.object(forKey: PrefsKey.autoFullScreenOnConnect) != nil {
             autoFullScreenOnConnect = defaults.bool(forKey: PrefsKey.autoFullScreenOnConnect)
+        }
+        if defaults.object(forKey: PrefsKey.tripleBufferingEnabled) != nil {
+            tripleBufferingEnabled = defaults.bool(forKey: PrefsKey.tripleBufferingEnabled)
         }
         if defaults.object(forKey: PrefsKey.clipboardSyncEnabled) != nil {
             clipboardSyncEnabled = defaults.bool(forKey: PrefsKey.clipboardSyncEnabled)
@@ -1036,6 +1047,7 @@ final class StreamSession: ObservableObject {
         hostAddress = targetHost
         metalView.swapCommandToCtrl = swapCommandToCtrl
         metalView.autoRelativeMouseEnabled = autoRelativeMouseEnabled
+        metalView.setTripleBufferingEnabled(tripleBufferingEnabled)
         warmStandbyHost = nil
         warmStandbyExpiresAt = nil
         isConnecting = true
@@ -1047,7 +1059,7 @@ final class StreamSession: ObservableObject {
         let reqBitrate = Int(bitrateMbps)
         let configC = buildConfigC()
         ClientLogger.shared.info(
-            "Connecting to \(targetHost):48990 (mode=\(reqW)x\(reqH)@\(reqFps)Hz bitrate=\(reqBitrate)Mbps fec=\(fecPercent)% hdr=\(hdrEnabled) vdd=\(useVirtualDisplay)/keep=\(keepVirtualDisplayOnDisconnect))"
+            "Connecting to \(targetHost):48990 (mode=\(reqW)x\(reqH)@\(reqFps)Hz bitrate=\(reqBitrate)Mbps fec=\(fecPercent)% hdr=\(hdrEnabled) vdd=\(useVirtualDisplay)/keep=\(keepVirtualDisplayOnDisconnect) tripleBuf=\(tripleBufferingEnabled))"
         )
 
         let view = metalView

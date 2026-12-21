@@ -147,6 +147,16 @@ final class MetalStreamNSView: NSView {
         colorLock.unlock()
     }
 
+    func setTripleBufferingEnabled(_ enabled: Bool) {
+        renderQueue.async { [weak self] in
+            guard let self = self else { return }
+            let target = enabled ? 3 : 2
+            if self.metalLayer.maximumDrawableCount != target {
+                self.metalLayer.maximumDrawableCount = target
+            }
+        }
+    }
+
     private let metalLayer = CAMetalLayer()
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
@@ -212,7 +222,7 @@ final class MetalStreamNSView: NSView {
         metalLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
         metalLayer.framebufferOnly = true
         metalLayer.isOpaque = true
-        metalLayer.maximumDrawableCount = 3
+        metalLayer.maximumDrawableCount = 2
         metalLayer.displaySyncEnabled = true
         layer = metalLayer
 

@@ -924,6 +924,7 @@ final class MenuCommandState: ObservableObject {
     @Published private(set) var muteHostAudio: Bool
     @Published private(set) var hostHasVirtualAudio: Bool
     @Published private(set) var autoFullScreenOnConnect: Bool
+    @Published private(set) var tripleBufferingEnabled: Bool
 
     let session: StreamSession
     private var cancellables: Set<AnyCancellable> = []
@@ -944,6 +945,7 @@ final class MenuCommandState: ObservableObject {
         self.muteHostAudio = session.muteHostAudio
         self.hostHasVirtualAudio = session.hostHasVirtualAudio
         self.autoFullScreenOnConnect = session.autoFullScreenOnConnect
+        self.tripleBufferingEnabled = session.tripleBufferingEnabled
 
         session.$appLanguage.removeDuplicates().dropFirst()
             .sink { [weak self] in self?.appLanguage = $0 }.store(in: &cancellables)
@@ -965,6 +967,8 @@ final class MenuCommandState: ObservableObject {
             .sink { [weak self] in self?.hostHasVirtualAudio = $0 }.store(in: &cancellables)
         session.$autoFullScreenOnConnect.removeDuplicates().dropFirst()
             .sink { [weak self] in self?.autoFullScreenOnConnect = $0 }.store(in: &cancellables)
+        session.$tripleBufferingEnabled.removeDuplicates().dropFirst()
+            .sink { [weak self] in self?.tripleBufferingEnabled = $0 }.store(in: &cancellables)
     }
 
     var l10n: L10n { L10n(isChinese: appLanguage.isChinese) }
@@ -1074,6 +1078,17 @@ struct NNStreamApp: App {
                     isOn: Binding(
                         get: { menuState.autoFullScreenOnConnect },
                         set: { session.autoFullScreenOnConnect = $0 }
+                    )
+                )
+
+                Toggle(
+                    l10n.menuTripleBuffering,
+                    isOn: Binding(
+                        get: { menuState.tripleBufferingEnabled },
+                        set: { enabled in
+                            session.tripleBufferingEnabled = enabled
+                            ClientLogger.shared.info("Metal triple buffering set to \(enabled ? "ON (3 drawables)" : "OFF (2 drawables)")")
+                        }
                     )
                 )
 
