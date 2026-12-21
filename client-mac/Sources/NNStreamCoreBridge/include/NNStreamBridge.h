@@ -58,6 +58,7 @@ typedef struct {
     NNHostProbeStatus status;
     NNRouteInterfaceKind routeKind;
     double rttMs; // < 0 when unavailable
+    uint32_t resolvedIpv4HostOrder; // 0 when unresolved
 } NNHostProbeResultC;
 
 typedef NS_ENUM(uint8_t, NNPowerAction) {

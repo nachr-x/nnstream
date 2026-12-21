@@ -368,6 +368,8 @@ struct L10n {
     var editorSaveButton: String { t("保存更改", "Save Changes") }
 
     // Smart Bitrate Recommendation
+    var bitrateAutoBadge: String { t("自动", "Auto") }
+    var bitrateRestoreAutoPill: String { t("恢复自动", "Auto") }
     func bitrateRecommendedPill(_ mbps: Int) -> String {
         isChinese ? "推荐 \(mbps)M" : "Rec \(mbps)M"
     }

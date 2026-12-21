@@ -702,7 +702,15 @@ struct HomeSetupView: View {
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(theme.inkPrimary)
 
-                if showRecPill {
+                if session.isBitrateAuto {
+                    Text(l10n.bitrateAutoBadge)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(theme.inkMuted)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(theme.controlWell))
+                        .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 1))
+                } else if showRecPill {
                     Button {
                         appDelegate.clearTextFocus()
                         session.enableAutoBitrate()
@@ -725,6 +733,25 @@ struct HomeSetupView: View {
                             Capsule()
                                 .strokeBorder(theme.accentBright.opacity(0.32), lineWidth: 1)
                         )
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                } else {
+                    Button {
+                        appDelegate.clearTextFocus()
+                        session.enableAutoBitrate()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text(l10n.bitrateRestoreAutoPill)
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .foregroundStyle(theme.inkSecondary)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(theme.controlWell))
+                        .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                     .focusEffectDisabled()

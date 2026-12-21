@@ -31,6 +31,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -268,38 +269,59 @@ NNRouteInterfaceKind ClassifyInterfaceName(const char *ifName) {
         return NNRouteInterfaceKindTunnel;
     }
 
+    static std::mutex cacheMutex;
+    static std::unordered_map<std::string, NNRouteInterfaceKind> cache;
+    static uint64_t lastRefreshUs = 0;
+    constexpr uint64_t kCacheTtlUs = 30ULL * 1000ULL * 1000ULL;
+
+    const std::string key(ifName);
+    const uint64_t nowUs = NowMicros();
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        if (lastRefreshUs != 0 && nowUs < lastRefreshUs + kCacheTtlUs) {
+            auto it = cache.find(key);
+            if (it != cache.end()) {
+                return it->second;
+            }
+        }
+    }
+
     CFArrayRef ifaces = SCNetworkInterfaceCopyAll();
     if (!ifaces) {
         return NNRouteInterfaceKindUnknown;
     }
 
-    NNRouteInterfaceKind kind = NNRouteInterfaceKindUnknown;
-    CFStringRef targetName = CFStringCreateWithCString(kCFAllocatorDefault, ifName, kCFStringEncodingUTF8);
-    if (targetName) {
-        const CFIndex count = CFArrayGetCount(ifaces);
-        for (CFIndex i = 0; i < count; ++i) {
-            auto iface = static_cast<SCNetworkInterfaceRef>(CFArrayGetValueAtIndex(ifaces, i));
-            if (!iface) continue;
-            CFStringRef bsdName = SCNetworkInterfaceGetBSDName(iface);
-            if (!bsdName || CFStringCompare(bsdName, targetName, 0) != kCFCompareEqualTo) {
-                continue;
-            }
-            CFStringRef ifaceType = SCNetworkInterfaceGetInterfaceType(iface);
-            if (ifaceType) {
-                if (CFEqual(ifaceType, kSCNetworkInterfaceTypeIEEE80211)) {
-                    kind = NNRouteInterfaceKindWiFi;
-                } else if (CFEqual(ifaceType, kSCNetworkInterfaceTypeEthernet) ||
-                           CFEqual(ifaceType, kSCNetworkInterfaceTypeBond) ||
-                           CFEqual(ifaceType, CFSTR("Bridge"))) {
-                    kind = NNRouteInterfaceKindEthernet;
-                }
-            }
-            break;
+    std::unordered_map<std::string, NNRouteInterfaceKind> refreshed;
+    const CFIndex count = CFArrayGetCount(ifaces);
+    for (CFIndex i = 0; i < count; ++i) {
+        auto iface = static_cast<SCNetworkInterfaceRef>(CFArrayGetValueAtIndex(ifaces, i));
+        if (!iface) continue;
+        CFStringRef bsdName = SCNetworkInterfaceGetBSDName(iface);
+        if (!bsdName) continue;
+        char bsdBuf[IFNAMSIZ]{};
+        if (!CFStringGetCString(bsdName, bsdBuf, sizeof(bsdBuf), kCFStringEncodingUTF8) || bsdBuf[0] == '\0') {
+            continue;
         }
-        CFRelease(targetName);
+        NNRouteInterfaceKind entryKind = NNRouteInterfaceKindUnknown;
+        CFStringRef ifaceType = SCNetworkInterfaceGetInterfaceType(iface);
+        if (ifaceType) {
+            if (CFEqual(ifaceType, kSCNetworkInterfaceTypeIEEE80211)) {
+                entryKind = NNRouteInterfaceKindWiFi;
+            } else if (CFEqual(ifaceType, kSCNetworkInterfaceTypeEthernet) ||
+                       CFEqual(ifaceType, kSCNetworkInterfaceTypeBond) ||
+                       CFEqual(ifaceType, CFSTR("Bridge"))) {
+                entryKind = NNRouteInterfaceKindEthernet;
+            }
+        }
+        refreshed[std::string(bsdBuf)] = entryKind;
     }
     CFRelease(ifaces);
-    return kind;
+
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    cache = std::move(refreshed);
+    lastRefreshUs = nowUs;
+    auto it = cache.find(key);
+    return (it != cache.end()) ? it->second : NNRouteInterfaceKindUnknown;
 }
 
 NNRouteInterfaceKind QueryRouteKindForConnectedSocket(int connectedSockFd) {
@@ -1563,12 +1585,14 @@ static NSString *LocText(NSString *zh, NSString *en) {
     result.status = NNHostProbeStatusUnreachable;
     result.routeKind = NNRouteInterfaceKindUnknown;
     result.rttMs = -1.0;
+    result.resolvedIpv4HostOrder = 0;
 
     const char *hostStr = [host UTF8String];
     sockaddr_in udpAddr{};
     if (!ResolveIpv4Address(hostStr, mediaPort, udpAddr)) {
         return result;
     }
+    result.resolvedIpv4HostOrder = ntohl(udpAddr.sin_addr.s_addr);
 
     int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (fd < 0) {

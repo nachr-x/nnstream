@@ -6,33 +6,42 @@ enum StreamNetworkTier: Equatable {
     case wifiLan
     case wanOrVpn
 
-    private static func isPrivateOrLocalIpv4(_ host: String) -> Bool? {
-        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 4 else { return nil }
-        var octets: [UInt8] = []
-        octets.reserveCapacity(4)
-        for p in parts {
-            guard let v = UInt8(p) else { return nil }
-            octets.append(v)
-        }
-        let a = octets[0], b = octets[1]
+    private static func isPrivateOrLocalIpv4(_ addr: UInt32) -> Bool {
+        let a = (addr >> 24) & 0xFF
+        let b = (addr >> 16) & 0xFF
         if a == 10 { return true }
         if a == 172 && (16...31).contains(b) { return true }
         if a == 192 && b == 168 { return true }
         if a == 169 && b == 254 { return true }
         if a == 127 { return true }
-        // CGNAT / Tailscale (100.64.0.0/10) is treated as non-LAN unless wired + ultra-low RTT.
-        if a == 100 && (64...127).contains(b) { return false }
         return false
     }
 
-    static func classify(host: String, routeKind: NNRouteInterfaceKind, minRttMs: Double?) -> StreamNetworkTier {
+    private static func isPrivateOrLocalIpv4(_ host: String) -> Bool? {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var addr: UInt32 = 0
+        for p in parts {
+            guard let v = UInt8(p) else { return nil }
+            addr = (addr << 8) | UInt32(v)
+        }
+        return isPrivateOrLocalIpv4(addr)
+    }
+
+    static func classify(
+        host: String,
+        resolvedIpv4HostOrder: UInt32 = 0,
+        routeKind: NNRouteInterfaceKind,
+        minRttMs: Double?
+    ) -> StreamNetworkTier {
         if routeKind == .tunnel {
             return .wanOrVpn
         }
-        let ipClass = isPrivateOrLocalIpv4(host)
+        let ipClass: Bool? = (resolvedIpv4HostOrder != 0)
+            ? isPrivateOrLocalIpv4(resolvedIpv4HostOrder)
+            : isPrivateOrLocalIpv4(host)
         if ipClass == false {
             if let rtt = minRttMs, routeKind == .ethernet && rtt < 5.0 {
                 return .wiredLan
@@ -41,16 +50,16 @@ enum StreamNetworkTier: Equatable {
         }
 
         if let rtt = minRttMs {
-            if rtt >= 20.0 {
+            if rtt >= 25.0 {
                 return .wanOrVpn
             }
             switch routeKind {
             case .wiFi:
                 return .wifiLan
             case .ethernet, .loopback:
-                return rtt >= 8.0 ? .wifiLan : .wiredLan
+                return rtt >= 12.0 ? .wifiLan : .wiredLan
             default:
-                return rtt < 5.0 ? .wiredLan : .wifiLan
+                return rtt < 8.0 ? .wiredLan : .wifiLan
             }
         }
 
@@ -60,6 +69,12 @@ enum StreamNetworkTier: Equatable {
         case .tunnel:
             return .wanOrVpn
         default:
+            if ipClass == nil {
+                let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty && !trimmed.lowercased().hasSuffix(".local") {
+                    return .wanOrVpn
+                }
+            }
             return .wiredLan
         }
     }
@@ -67,6 +82,7 @@ enum StreamNetworkTier: Equatable {
 
 struct DeviceNetworkInfo: Equatable {
     var routeKind: NNRouteInterfaceKind = .unknown
+    var resolvedIpv4HostOrder: UInt32 = 0
     var recentRttSamplesMs: [Double] = []
 
     var minRttMs: Double? {
@@ -82,7 +98,12 @@ struct DeviceNetworkInfo: Equatable {
     }
 
     func tier(forHost host: String) -> StreamNetworkTier {
-        StreamNetworkTier.classify(host: host, routeKind: routeKind, minRttMs: minRttMs)
+        StreamNetworkTier.classify(
+            host: host,
+            resolvedIpv4HostOrder: resolvedIpv4HostOrder,
+            routeKind: routeKind,
+            minRttMs: minRttMs
+        )
     }
 }
 
