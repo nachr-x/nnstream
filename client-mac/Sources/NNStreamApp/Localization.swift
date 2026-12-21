@@ -306,4 +306,63 @@ struct L10n {
     }
     var alertShutdownConfirm: String { t("强制关机", "Shut Down") }
     var alertShutdownFailedTitle: String { t("远程关机失败", "Remote Shutdown Failed") }
+
+    // Modern Home UI & Hero
+    var heroOnlineReady: String { t("在线 · 就绪", "Online · Ready") }
+    var heroOffline: String { t("离线", "Offline") }
+    var heroEditButton: String { t("编辑", "Edit") }
+    var heroBlankHostHint: String { t("点击编辑填写主机局域网 IP", "Click Edit to enter host LAN IP") }
+    var heroConnectButton: String { t("连接并串流", "Connect & Stream") }
+    var heroWakeButton: String { t("唤醒 WOL", "Wake WOL") }
+    var heroPowerButton: String { t("电源", "Power") }
+
+    // Card Section Headers
+    var cardVideoNetwork: String { t("视频与网络设置", "Video & Network") }
+    var cardDisplayAudio: String { t("显示与音频", "Display & Audio") }
+    var cardPeripherals: String { t("外设与操控", "Peripherals & Input") }
+
+    // Video & Network Controls
+    var labelFecShort: String { t("FEC 冗余", "FEC Redundancy") }
+    var fecTooltip: String {
+        t("前向纠错抗丢包冗余（推荐 10%，局域网极稳可关闭）",
+          "Forward Error Correction redundancy (10% recommended; turn off on lossless LAN)")
+    }
+    var fecSegOff: String { t("关闭", "Off") }
+
+    // Concise Switch Labels & Subtitles
+    var switchHdrTitle: String { t("10-bit HDR (EDR)", "10-bit HDR (EDR)") }
+    var switchHdrSubtitle: String { t("HEVC Main10 + Metal XDR", "HEVC Main10 + Metal XDR") }
+    var switchVddTitle: String { t("虚拟显示器", "Virtual Display") }
+    var switchVddSubtitle: String { t("连接时独占虚拟主屏", "Exclusive virtual primary on connect") }
+    var switchKeepVddTitle: String { t("保留虚拟屏 (5 分钟)", "Keep Virtual Display (5 min)") }
+    var switchKeepVddSubtitle: String { t("断开后保留以快速重连", "Stay active for fast reconnect") }
+    var switchMuteHostTitle: String { t("静音被控端", "Mute Host Audio") }
+    var switchMuteHostSubtitle: String { t("虚拟声卡输出，断开自动恢复", "Virtual audio route, auto-restores") }
+    var switchGamepadTitle: String { t("手柄透传", "Gamepad Passthrough") }
+    var switchGamepadSubtitle: String { t("支持 Xbox / PlayStation + 震动", "Xbox / PlayStation + rumble") }
+    var switchAutoMouseTitle: String { t("自动锁定鼠标", "Auto Mouse Lock") }
+    var switchAutoMouseSubtitle: String { t("3D / FPS 游戏相对视角控制", "Relative camera capture for 3D / FPS") }
+    var switchSwapCmdCtrlTitle: String { t("互换 ⌘ 与 ⌃", "Swap ⌘ & ⌃") }
+    var switchSwapCmdCtrlSubtitle: String { t("⌘ → Ctrl，⌃ → Win", "⌘ → Ctrl, ⌃ → Win") }
+
+    // Edit Host Sheet
+    var editorTitleEdit: String { t("编辑主机信息", "Edit Host") }
+    var editorTitleAdd: String { t("添加主机", "Add Host") }
+    var editorSubtitle: String {
+        t("修改设备备注、局域网地址与远程唤醒配置",
+          "Configure device nickname, LAN address, and Wake-on-LAN")
+    }
+    var editorOptionalBadge: String { t("可选", "Optional") }
+    var editorHostLabel: String { t("主机地址 (IP / Hostname)", "Host Address (IP / Hostname)") }
+    var editorPortHint: String { t("默认连接端口 TCP 48990 · UDP 48991", "Default ports: TCP 48990 · UDP 48991") }
+    var editorMacHint: String {
+        t("用于局域网唤醒 (WOL)，首次连接成功后将自动获取",
+          "Used for Wake-on-LAN (WOL); auto-filled on first connect")
+    }
+    var editorMacInvalidHint: String {
+        t("MAC 格式无效（示例：AA:BB:CC:DD:EE:FF）",
+          "Invalid MAC format (e.g. AA:BB:CC:DD:EE:FF)")
+    }
+    var editorShortcutHint: String { t("Esc 取消 · ⌘↵ 保存", "Esc Cancel · ⌘↵ Save") }
+    var editorSaveButton: String { t("保存更改", "Save Changes") }
 }

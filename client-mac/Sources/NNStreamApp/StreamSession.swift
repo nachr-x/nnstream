@@ -218,6 +218,7 @@ final class StreamSession: ObservableObject {
     let gamepadManager = GamepadManager()
     let audioPlayer = AudioPlayer()
     let statusBar = StatusBarController()
+    let hostEditor = HostEditorController()
     let clipboardSync = ClipboardSyncManager()
 
     private var decoder: VideoDecoder?
@@ -263,6 +264,16 @@ final class StreamSession: ObservableObject {
 
     var isWakingSelectedDevice: Bool {
         visibleWakePhaseForSelectedDevice.isInProgress
+    }
+
+    var hasNonIdleStatusMessage: Bool {
+        if isConnecting || !pendingPowerActionByDevice.isEmpty {
+            return true
+        }
+        let trimmed = statusMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let idleMessages: Set<String> = ["未连接", "Disconnected", "已断开连接"]
+        return !idleMessages.contains(trimmed)
     }
 
     var activeSessionDisplayName: String {
