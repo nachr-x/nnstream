@@ -461,6 +461,83 @@ void TestMtuAutoSizingAndCustomShardPayload() {
     NN_CHECK(res.frame.data == payload);
 }
 
+void TestStripeInterleavingBurstLossRecovery() {
+    std::mt19937 rng(900300);
+    nn::net::VideoPacketizer packetizer;
+
+    // 1. Real 90Hz/300Mbps IDR workload: 900KB, 10% FEC, 1360B shard payload.
+    std::vector<uint8_t> payload(900 * 1024);
+    for (auto& b : payload) b = static_cast<uint8_t>(rng() & 0xFFu);
+
+    auto pkt = packetizer.Packetize(
+        100, payload.data(), payload.size(), 500000ULL, nn::proto::kVideoFlagIdr,
+        nn::proto::CodecType::Hevc10BitHdr, 10, 300000, 90, 250, 1360);
+    NN_CHECK(pkt.datagrams.size() > 700);
+
+    // Verify first round contains one shard from each stripe (all distinct stripe_idx).
+    nn::proto::VideoPacketHeader first_vh{};
+    std::memcpy(&first_vh, pkt.datagrams[0].bytes.data() + sizeof(nn::proto::UdpHeader), sizeof(first_vh));
+    const size_t stripe_count = first_vh.stripe_count;
+    NN_CHECK(stripe_count == 22);
+    std::vector<bool> seen_stripe(stripe_count, false);
+    for (size_t i = 0; i < stripe_count; ++i) {
+        nn::proto::VideoPacketHeader vh{};
+        std::memcpy(&vh, pkt.datagrams[i].bytes.data() + sizeof(nn::proto::UdpHeader), sizeof(vh));
+        NN_CHECK(vh.stripe_idx < stripe_count);
+        NN_CHECK(!seen_stripe[vh.stripe_idx]);
+        seen_stripe[vh.stripe_idx] = true;
+    }
+
+    // Verify dropping 60 contiguous packets at start, middle, tail-data, or end recovers completely.
+    const size_t total = pkt.datagrams.size();
+    const size_t burst_len = 60;
+    const size_t drop_starts[4] = {0, total / 2, total - 140, total - burst_len};
+    for (size_t drop_start : drop_starts) {
+        nn::net::VideoDepacketizer depacketizer;
+        nn::net::DepacketizerResult res;
+        bool dropped_data_shard = false;
+        for (size_t i = 0; i < total; ++i) {
+            if (i >= drop_start && i < drop_start + burst_len) {
+                nn::proto::VideoPacketHeader vh{};
+                std::memcpy(&vh, pkt.datagrams[i].bytes.data() + sizeof(nn::proto::UdpHeader), sizeof(vh));
+                if (vh.shard_idx < vh.data_shards) {
+                    dropped_data_shard = true;
+                }
+                continue;
+            }
+            auto r = depacketizer.PushDatagram(pkt.datagrams[i].bytes.data(), pkt.datagrams[i].bytes.size());
+            if (r.frame_ready) {
+                res = std::move(r);
+                break;
+            }
+        }
+        NN_CHECK(res.frame_ready);
+        NN_CHECK(res.frame.recovered_by_fec == dropped_data_shard);
+        NN_CHECK(res.frame.data == payload);
+    }
+
+    // 2. Short tail stripe protection: 32*3 + 2 = 98 data shards (tail stripe has only 2 data + 1 parity).
+    std::vector<uint8_t> tail_payload(98 * 1360);
+    for (auto& b : tail_payload) b = static_cast<uint8_t>(rng() & 0xFFu);
+
+    auto tail_pkt = packetizer.Packetize(
+        101, tail_payload.data(), tail_payload.size(), 511111ULL, nn::proto::kVideoFlagIdr,
+        nn::proto::CodecType::Hevc10BitHdr, 10, 300000, 90, 200, 1360);
+    nn::net::VideoDepacketizer tail_depacketizer;
+    nn::net::DepacketizerResult tail_res;
+    for (size_t i = 0; i < tail_pkt.datagrams.size(); ++i) {
+        if (i < 10) continue; // Drop 10 contiguous packets starting at index 0.
+        auto r = tail_depacketizer.PushDatagram(tail_pkt.datagrams[i].bytes.data(), tail_pkt.datagrams[i].bytes.size());
+        if (r.frame_ready) {
+            tail_res = std::move(r);
+            break;
+        }
+    }
+    NN_CHECK(tail_res.frame_ready);
+    NN_CHECK(tail_res.frame.recovered_by_fec);
+    NN_CHECK(tail_res.frame.data == tail_payload);
+}
+
 void TestProtocolWireStructSizes() {
     static_assert(sizeof(nn::proto::CursorShapeHeader) == 12, "CursorShapeHeader size must remain 12 bytes");
     static_assert(sizeof(nn::proto::CursorPositionSync) == 8, "CursorPositionSync size must be 8 bytes");
@@ -479,6 +556,7 @@ int main() {
     TestPacingWindowSmoothing();
     TestRollingStats();
     TestMtuAutoSizingAndCustomShardPayload();
+    TestStripeInterleavingBurstLossRecovery();
     TestProtocolWireStructSizes();
     std::cout << "All nnStream shared tests passed!\n";
     return 0;

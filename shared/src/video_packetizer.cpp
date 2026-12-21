@@ -79,6 +79,9 @@ PacketizedFrame VideoPacketizer::Packetize(uint32_t frame_id,
     std::vector<uint8_t> padded_tail;
     std::vector<const uint8_t*> stripe_ptrs;
     std::vector<std::vector<uint8_t>> parity_bufs;
+    std::vector<std::vector<EncodedDatagram>> stripe_datagrams(stripe_count);
+    size_t total_datagrams = 0;
+    size_t max_shards_in_stripe = 0;
 
     size_t offset = 0;
     for (size_t s = 0; s < stripe_count; ++s) {
@@ -114,6 +117,9 @@ PacketizedFrame VideoPacketizer::Packetize(uint32_t frame_id,
             fec::ReedSolomon::Encode(stripe_ptrs, stripe_shard_bytes, parity_count, parity_bufs);
         }
 
+        auto& cur_stripe = stripe_datagrams[s];
+        cur_stripe.reserve(k + parity_count);
+
         const auto emit_shard = [&](uint8_t shard_idx, const uint8_t* ptr) {
             EncodedDatagram dg;
             dg.bytes.resize(kMinVideoDatagramSize + stripe_shard_bytes);
@@ -141,7 +147,7 @@ PacketizedFrame VideoPacketizer::Packetize(uint32_t frame_id,
             std::memcpy(dg.bytes.data(), &uh, sizeof(uh));
             std::memcpy(dg.bytes.data() + sizeof(uh), &vh, sizeof(vh));
             std::memcpy(dg.bytes.data() + kMinVideoDatagramSize, ptr, stripe_shard_bytes);
-            out.datagrams.push_back(std::move(dg));
+            cur_stripe.push_back(std::move(dg));
         };
 
         for (size_t d = 0; d < k; ++d) {
@@ -149,6 +155,33 @@ PacketizedFrame VideoPacketizer::Packetize(uint32_t frame_id,
         }
         for (size_t p = 0; p < parity_count; ++p) {
             emit_shard(static_cast<uint8_t>(k + p), parity_bufs[p].data());
+        }
+
+        total_datagrams += cur_stripe.size();
+        max_shards_in_stripe = std::max(max_shards_in_stripe, cur_stripe.size());
+    }
+
+    // Cross-stripe interleaving: spread shards from every stripe evenly across the frame
+    // transmission window so a short contiguous burst loss hits different FEC stripes instead
+    // of exhausting a single stripe's parity budget. Shorter tail stripes use proportional
+    // round spacing across [0, max_shards_in_stripe - 1] for equal burst protection.
+    if (stripe_count == 1) {
+        out.datagrams = std::move(stripe_datagrams[0]);
+    } else {
+        std::vector<std::vector<EncodedDatagram>> rounds(max_shards_in_stripe);
+        for (size_t s = 0; s < stripe_count; ++s) {
+            auto& cur = stripe_datagrams[s];
+            const size_t n_s = cur.size();
+            for (size_t j = 0; j < n_s; ++j) {
+                const size_t r = (j * max_shards_in_stripe) / n_s;
+                rounds[r].push_back(std::move(cur[j]));
+            }
+        }
+        out.datagrams.reserve(total_datagrams);
+        for (auto& round : rounds) {
+            for (auto& dg : round) {
+                out.datagrams.push_back(std::move(dg));
+            }
         }
     }
 
