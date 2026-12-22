@@ -643,6 +643,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.justDismissedCloseSheet = true
                 session.disconnect()
             } else if session.isConnected {
+                if session.showStatsHud && session.pinStatsOverlay {
+                    session.showStatsPopover = true
+                }
                 DispatchQueue.main.async {
                     session.metalView.window?.makeFirstResponder(session.metalView)
                     session.metalView.restoreRelativeMouseIfNeeded()
@@ -814,6 +817,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.isShowingQuitAlert = false
                 ClientLogger.shared.info("Quit cancelled by user")
                 if let session = self.session, session.isConnected {
+                    if session.showStatsHud && session.pinStatsOverlay {
+                        session.showStatsPopover = true
+                    }
                     DispatchQueue.main.async {
                         session.metalView.window?.makeFirstResponder(session.metalView)
                         session.metalView.restoreRelativeMouseIfNeeded()
@@ -1040,7 +1046,7 @@ struct NNStreamApp: App {
 
                 Button(l10n.menuShowStats) {
                     if session.showStatsHud {
-                        session.showStatsPopover.toggle()
+                        session.toggleStatsPopover()
                     } else {
                         session.statusBar.togglePopover(nil)
                     }
@@ -1071,9 +1077,6 @@ struct NNStreamApp: App {
                         get: { menuState.showStatsHud },
                         set: { enabled in
                             session.showStatsHud = enabled
-                            if !enabled {
-                                session.showStatsPopover = false
-                            }
                         }
                     )
                 )
@@ -1209,7 +1212,7 @@ struct ContentView: View {
                     if session.showStatsHud {
                         VStack(alignment: .leading, spacing: 8) {
                             Button {
-                                session.showStatsPopover.toggle()
+                                session.toggleStatsPopover()
                             } label: {
                                 minimalHudPill
                             }
@@ -1257,7 +1260,6 @@ struct ContentView: View {
                 session.hostEditor.dismiss()
             } else {
                 session.showStatsPopover = false
-                session.pinStatsOverlay = false
             }
             session.statusBar.update(connected: connected, session: session)
             DispatchQueue.main.async {

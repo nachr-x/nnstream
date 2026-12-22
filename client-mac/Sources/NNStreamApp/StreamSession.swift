@@ -76,6 +76,7 @@ enum ResolutionPreset: String, CaseIterable, Identifiable {
 private enum PrefsKey {
     static let language = "nn.language"
     static let showStatsHud = "nn.showStatsHud"
+    static let pinStatsOverlay = "nn.pinStatsOverlay"
     static let autoFullScreenOnConnect = "nn.autoFullScreenOnConnect"
     static let preserveAspectRatio = "nn.preserveAspectRatio"
     static let tripleBufferingEnabled = "nn.tripleBufferingEnabled"
@@ -213,7 +214,16 @@ final class StreamSession: ObservableObject {
         didSet { savePref(clipboardSyncEnabled, forKey: PrefsKey.clipboardSyncEnabled) }
     }
     @Published var showStatsHud: Bool = true {
-        didSet { savePref(showStatsHud, forKey: PrefsKey.showStatsHud) }
+        didSet {
+            savePref(showStatsHud, forKey: PrefsKey.showStatsHud)
+            if !showStatsHud {
+                if showStatsPopover {
+                    showStatsPopover = false
+                }
+            } else if isConnected && pinStatsOverlay && !showStatsPopover {
+                showStatsPopover = true
+            }
+        }
     }
     @Published var autoFullScreenOnConnect: Bool = false {
         didSet { savePref(autoFullScreenOnConnect, forKey: PrefsKey.autoFullScreenOnConnect) }
@@ -245,7 +255,9 @@ final class StreamSession: ObservableObject {
     @Published var pendingPowerActionByDevice: [UUID: NNPowerAction] = [:]
     @Published var relativeMouseActive: Bool = false
     @Published var showStatsPopover: Bool = false
-    @Published var pinStatsOverlay: Bool = false
+    @Published var pinStatsOverlay: Bool = false {
+        didSet { savePref(pinStatsOverlay, forKey: PrefsKey.pinStatsOverlay) }
+    }
     @Published var statusMessage: String = "未连接"
     @Published var serverGpuName: String = ""
     @Published var stats: NNStreamStatsC = NNStreamStatsC()
@@ -616,6 +628,9 @@ final class StreamSession: ObservableObject {
 
         if defaults.object(forKey: PrefsKey.showStatsHud) != nil {
             showStatsHud = defaults.bool(forKey: PrefsKey.showStatsHud)
+        }
+        if defaults.object(forKey: PrefsKey.pinStatsOverlay) != nil {
+            pinStatsOverlay = defaults.bool(forKey: PrefsKey.pinStatsOverlay)
         }
         if defaults.object(forKey: PrefsKey.autoFullScreenOnConnect) != nil {
             autoFullScreenOnConnect = defaults.bool(forKey: PrefsKey.autoFullScreenOnConnect)
@@ -1300,6 +1315,7 @@ final class StreamSession: ObservableObject {
                 self.activeSessionKeepVddOnDisconnect =
                     configC.useVirtualDisplay && configC.keepVirtualDisplayOnDisconnect
                 self.isConnected = true
+                self.showStatsPopover = self.showStatsHud && self.pinStatsOverlay
                 self.hostSupportsClipboardText = self.core.serverCapabilities.supportsClipboardText
                 self.hostHasVirtualAudio = self.core.serverCapabilities.hasVirtualAudioDriver
                 if self.hostSupportsClipboardText {
@@ -1387,6 +1403,14 @@ final class StreamSession: ObservableObject {
         }
     }
 
+    func toggleStatsPopover() {
+        let nextShown = !showStatsPopover
+        showStatsPopover = nextShown
+        if !nextShown && pinStatsOverlay {
+            pinStatsOverlay = false
+        }
+    }
+
     func disconnect(forceRestoreDisplay: Bool = false) {
         connectAttemptId &+= 1
         isConnecting = false
@@ -1447,7 +1471,6 @@ final class StreamSession: ObservableObject {
         decoder = nil
         isConnected = false
         showStatsPopover = false
-        pinStatsOverlay = false
         statusMessage = message
         if isAppForegroundActive && !isConnecting {
             startPresenceMonitoring(immediate: true)
