@@ -11,11 +11,6 @@ struct DeviceSidebarView: View {
     private var theme: NNTheme { NNTheme(colorScheme: colorScheme) }
     private var l10n: L10n { session.l10n }
 
-    private var appVersionLabel: String {
-        let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "dev"
-        return "v\(ver)"
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             // Native macOS traffic-light space (intentionally clean with no redundant app title/logo)
@@ -110,10 +105,22 @@ struct DeviceSidebarView: View {
 
                 Spacer()
 
-                Text(appVersionLabel)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(theme.inkMuted)
+                Button {
+                    appDelegate.clearTextFocus()
+                    session.hostEditor.dismiss()
+                    session.globalSettings.open()
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(theme.inkSecondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .disabled(session.isConnecting)
+                .opacity(session.isConnecting ? 0.45 : 1.0)
+                .help(l10n.globalSettingsTooltip)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)

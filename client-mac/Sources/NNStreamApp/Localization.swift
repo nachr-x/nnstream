@@ -384,7 +384,6 @@ struct L10n {
     }
 
     // Global Settings Sheet
-    var topBarGlobalSettings: String { t("全局设置", "Settings") }
     var globalSettingsTooltip: String { t("打开应用全局设置 (⌘,)", "Open Global Settings (⌘,)") }
     var globalSettingsTitle: String { t("全局设置", "Global Settings") }
     var globalSettingsSubtitle: String {

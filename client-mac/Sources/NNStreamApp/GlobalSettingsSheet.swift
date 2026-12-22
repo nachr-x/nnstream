@@ -22,6 +22,11 @@ struct GlobalSettingsSheet: View {
     private var theme: NNTheme { NNTheme(colorScheme: colorScheme) }
     private var l10n: L10n { session.l10n }
 
+    private var appVersionLabel: String {
+        let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "dev"
+        return "v\(ver)"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             headerSection
@@ -238,6 +243,11 @@ struct GlobalSettingsSheet: View {
             }
             .buttonStyle(NNSecondaryButtonStyle(theme: theme, verticalPadding: 7, horizontalPadding: 12))
             .focusEffectDisabled()
+
+            Text(appVersionLabel)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(theme.inkMuted)
 
             Spacer()
 

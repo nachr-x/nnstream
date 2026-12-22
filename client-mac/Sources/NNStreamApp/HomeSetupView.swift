@@ -68,34 +68,6 @@ struct HomeSetupView: View {
             if session.hasNonIdleStatusMessage {
                 dynamicStatusPill
             }
-
-            Button {
-                appDelegate.clearTextFocus()
-                hostEditor.dismiss()
-                globalSettings.open()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(theme.inkSecondary)
-                    Text(l10n.topBarGlobalSettings)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(theme.inkPrimary)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(theme.secondaryButtonBg))
-                .overlay(Capsule().strokeBorder(theme.secondaryButtonBorder, lineWidth: 1))
-                .shadow(
-                    color: theme.isDark ? .clear : Color(hex: 0x0F172A, opacity: 0.04),
-                    radius: 1.5,
-                    x: 0,
-                    y: 1
-                )
-            }
-            .buttonStyle(.plain)
-            .focusEffectDisabled()
-            .help(l10n.globalSettingsTooltip)
         }
         .frame(maxWidth: 760)
         .frame(maxWidth: .infinity)
