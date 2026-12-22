@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let homeWindowSize = NSSize(width: 1080, height: 740)
     private static let streamMinWindowSize = NSSize(width: 640, height: 360)
     private static let streamWindowFramePrefsKey = "nn.streamWindowFrame"
+    private static let homeWindowOriginPrefsKey = "nn.homeWindowOrigin"
 
     weak var session: StreamSession?
     private weak var mainWindow: NSWindow?
@@ -26,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var isUpdatingWindowMode = false
     private var lastHomeWindowOrigin: NSPoint?
     private var lastHomeWindowSize: NSSize?
+    private var didRestoreInitialHomeWindowOrigin = false
     private var homeTransitionGeneration: UInt64 = 0
     private var didApplyStreamWindowFrameForCurrentSession = false
 
@@ -342,6 +344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 Task { @MainActor in
                     guard let self = self, let win = window else { return }
                     self.recordStreamWindowFrameIfApplicable(win)
+                    self.recordHomeWindowOriginIfApplicable(win)
                 }
             }
             windowObservers.append(contentsOf: [
@@ -361,7 +364,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             && !window.styleMask.contains(.fullScreen)
             && !isEnteringFullScreen
             && !isExitingFullScreen {
-            applyHomeWindowMode(for: window, restoreFrame: false)
+            let shouldRestoreInitial = !didRestoreInitialHomeWindowOrigin
+            if shouldRestoreInitial {
+                didRestoreInitialHomeWindowOrigin = true
+                if lastHomeWindowOrigin == nil {
+                    lastHomeWindowOrigin = loadSavedHomeWindowOrigin()
+                }
+            }
+            applyHomeWindowMode(
+                for: window,
+                restoreFrame: shouldRestoreInitial && lastHomeWindowOrigin != nil
+            )
         }
     }
 
@@ -724,6 +737,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !win.styleMask.contains(.fullScreen) && !isEnteringFullScreen && !isExitingFullScreen {
             lastHomeWindowOrigin = win.frame.origin
             lastHomeWindowSize = win.frame.size
+            UserDefaults.standard.set(NSStringFromPoint(win.frame.origin), forKey: Self.homeWindowOriginPrefsKey)
         }
 
         isUpdatingWindowMode = true
@@ -775,7 +789,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let origin: NSPoint
-        if restoreFrame, let savedOrigin = lastHomeWindowOrigin {
+        if restoreFrame, let savedOrigin = lastHomeWindowOrigin ?? loadSavedHomeWindowOrigin() {
             origin = savedOrigin
         } else {
             origin = NSPoint(
@@ -935,6 +949,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         UserDefaults.standard.set(NSStringFromRect(window.frame), forKey: Self.streamWindowFramePrefsKey)
+    }
+
+    private func loadSavedHomeWindowOrigin() -> NSPoint? {
+        guard let savedStr = UserDefaults.standard.string(forKey: Self.homeWindowOriginPrefsKey),
+              !savedStr.isEmpty else {
+            return nil
+        }
+        return NSPointFromString(savedStr)
+    }
+
+    private func recordHomeWindowOriginIfApplicable(_ window: NSWindow) {
+        guard !isUpdatingWindowMode
+            && !isEnteringFullScreen
+            && !isExitingFullScreen
+            && !window.styleMask.contains(.fullScreen) else {
+            return
+        }
+        guard session?.isConnected != true && session?.isTransitioningToHome != true else { return }
+        let origin = NSPoint(x: window.frame.origin.x.rounded(), y: window.frame.origin.y.rounded())
+        lastHomeWindowOrigin = origin
+        UserDefaults.standard.set(NSStringFromPoint(origin), forKey: Self.homeWindowOriginPrefsKey)
     }
 
     private func clampedFrame(_ rect: NSRect, toVisibleFrame visible: NSRect) -> NSRect {
