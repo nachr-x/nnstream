@@ -532,19 +532,28 @@ struct HomeSetupView: View {
                     settingRow(icon: "aspectratio", label: l10n.labelResolution) {
                         Menu {
                             ForEach(ResolutionPreset.allCases) { preset in
+                                let label = preset.displayName(
+                                    l10n: l10n,
+                                    matchedWidth: session.matchedDisplayWidth,
+                                    matchedHeight: session.matchedDisplayHeight
+                                )
                                 Button {
                                     session.resolutionPreset = preset
                                 } label: {
                                     if session.resolutionPreset == preset {
-                                        Label(preset.displayName(l10n: l10n), systemImage: "checkmark")
+                                        Label(label, systemImage: "checkmark")
                                     } else {
-                                        Text(preset.displayName(l10n: l10n))
+                                        Text(label)
                                     }
                                 }
                             }
                         } label: {
                             HStack(spacing: 8) {
-                                Text(session.resolutionPreset.displayName(l10n: l10n))
+                                Text(session.resolutionPreset.displayName(
+                                    l10n: l10n,
+                                    matchedWidth: session.matchedDisplayWidth,
+                                    matchedHeight: session.matchedDisplayHeight
+                                ))
                                     .font(.system(size: 12, weight: .medium, design: .monospaced))
                                     .foregroundStyle(theme.inkPrimary)
                                     .lineLimit(1)

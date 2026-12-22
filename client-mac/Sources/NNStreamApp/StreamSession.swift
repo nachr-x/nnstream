@@ -1,8 +1,10 @@
+import AppKit
 import Combine
 import Foundation
 @preconcurrency import NNStreamCoreBridge
 
 enum ResolutionPreset: String, CaseIterable, Identifiable {
+    case matchDisplay = "匹配当前屏幕"
     case xdr5K = "5K (5120×2880)"
     case uhd4K = "4K (3840×2160)"
     case qhd2K = "2K (2560×1440)"
@@ -13,6 +15,8 @@ enum ResolutionPreset: String, CaseIterable, Identifiable {
 
     func displayName(l10n: L10n) -> String {
         switch self {
+        case .matchDisplay:
+            return l10n.presetMatchDisplay
         case .custom:
             return l10n.presetCustom
         default:
@@ -20,8 +24,18 @@ enum ResolutionPreset: String, CaseIterable, Identifiable {
         }
     }
 
+    func displayName(l10n: L10n, matchedWidth: UInt16, matchedHeight: UInt16) -> String {
+        switch self {
+        case .matchDisplay:
+            return l10n.presetMatchDisplayWithSize(width: matchedWidth, height: matchedHeight)
+        default:
+            return displayName(l10n: l10n)
+        }
+    }
+
     var storageKey: String {
         switch self {
+        case .matchDisplay: return "match_display"
         case .xdr5K: return "5k"
         case .uhd4K: return "4k"
         case .qhd2K: return "2k"
@@ -32,6 +46,7 @@ enum ResolutionPreset: String, CaseIterable, Identifiable {
 
     init?(storageKey: String) {
         switch storageKey {
+        case "match_display": self = .matchDisplay
         case "5k": self = .xdr5K
         case "4k": self = .uhd4K
         case "2k": self = .qhd2K
@@ -48,6 +63,7 @@ enum ResolutionPreset: String, CaseIterable, Identifiable {
 
     var dimensions: (UInt16, UInt16)? {
         switch self {
+        case .matchDisplay: return nil
         case .xdr5K: return (5120, 2880)
         case .uhd4K: return (3840, 2160)
         case .qhd2K: return (2560, 1440)
@@ -61,6 +77,7 @@ private enum PrefsKey {
     static let language = "nn.language"
     static let showStatsHud = "nn.showStatsHud"
     static let autoFullScreenOnConnect = "nn.autoFullScreenOnConnect"
+    static let preserveAspectRatio = "nn.preserveAspectRatio"
     static let tripleBufferingEnabled = "nn.tripleBufferingEnabled"
     static let clipboardSyncEnabled = "nn.clipboardSyncEnabled"
     static let devices = "nn.devices"
@@ -201,12 +218,20 @@ final class StreamSession: ObservableObject {
     @Published var autoFullScreenOnConnect: Bool = false {
         didSet { savePref(autoFullScreenOnConnect, forKey: PrefsKey.autoFullScreenOnConnect) }
     }
+    @Published var preserveAspectRatio: Bool = true {
+        didSet {
+            savePref(preserveAspectRatio, forKey: PrefsKey.preserveAspectRatio)
+            metalView.setPreserveAspectRatio(preserveAspectRatio)
+        }
+    }
     @Published var tripleBufferingEnabled: Bool = false {
         didSet {
             savePref(tripleBufferingEnabled, forKey: PrefsKey.tripleBufferingEnabled)
             metalView.setTripleBufferingEnabled(tripleBufferingEnabled)
         }
     }
+    @Published private(set) var matchedDisplayWidth: UInt16 = 3840
+    @Published private(set) var matchedDisplayHeight: UInt16 = 2160
 
     // Live runtime state
     @Published var isConnected: Bool = false
@@ -365,11 +390,84 @@ final class StreamSession: ObservableObject {
         return Date() < expiresAt
     }
 
+    static func resolveMatchedDisplayDimensions(for targetScreen: NSScreen?) -> (UInt16, UInt16) {
+        guard let screen = targetScreen ?? NSScreen.main ?? NSScreen.screens.first else {
+            return (3840, 2160)
+        }
+        let frameW = max(1.0, Double(screen.frame.width))
+        let frameH = max(1.0, Double(screen.frame.height))
+        let scale = max(1.0, Double(screen.backingScaleFactor))
+        var pixelW = frameW * scale
+        var pixelH = frameH * scale
+
+        if let displayNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            let displayID = CGDirectDisplayID(displayNumber.uint32Value)
+            let isLandscape = frameW >= frameH
+            let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+            if let modes = CGDisplayCopyAllDisplayModes(displayID, opts) as? [CGDisplayMode] {
+                let kDisplayModeNativeFlag: UInt32 = 0x02000000
+                let bestNative = modes
+                    .filter { mode in
+                        (mode.ioFlags & kDisplayModeNativeFlag) != 0 &&
+                        mode.pixelWidth >= 640 &&
+                        mode.pixelHeight >= 480 &&
+                        ((mode.pixelWidth >= mode.pixelHeight) == isLandscape)
+                    }
+                    .max { a, b in
+                        (a.pixelWidth * a.pixelHeight) < (b.pixelWidth * b.pixelHeight)
+                    }
+                if let best = bestNative {
+                    pixelW = Double(best.pixelWidth)
+                    pixelH = Double(best.pixelHeight)
+                } else if let cur = CGDisplayCopyDisplayMode(displayID),
+                          cur.pixelWidth >= 640, cur.pixelHeight >= 480 {
+                    pixelW = Double(cur.pixelWidth)
+                    pixelH = Double(cur.pixelHeight)
+                }
+            } else if let cur = CGDisplayCopyDisplayMode(displayID),
+                      cur.pixelWidth >= 640, cur.pixelHeight >= 480 {
+                pixelW = Double(cur.pixelWidth)
+                pixelH = Double(cur.pixelHeight)
+            }
+        }
+
+        let safeTopPt = max(0.0, Double(screen.safeAreaInsets.top))
+        if safeTopPt > 0.0 && frameH > safeTopPt {
+            pixelH = (pixelH * ((frameH - safeTopPt) / frameH)).rounded()
+        }
+
+        let maxW = 5120.0
+        let maxH = 2880.0
+        if pixelW > maxW || pixelH > maxH {
+            let factor = min(maxW / pixelW, maxH / pixelH)
+            pixelW *= factor
+            pixelH *= factor
+        }
+
+        let alignedW = max(640, min(5120, Int(pixelW.rounded()) & ~7))
+        let alignedH = max(480, min(2880, Int(pixelH.rounded()) & ~7))
+        return (UInt16(alignedW), UInt16(alignedH))
+    }
+
+    func refreshMatchedDisplayDimensions(for screen: NSScreen? = nil) {
+        let effectiveScreen = screen ?? metalView.window?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
+        let (w, h) = Self.resolveMatchedDisplayDimensions(for: effectiveScreen)
+        if w != matchedDisplayWidth || h != matchedDisplayHeight {
+            matchedDisplayWidth = w
+            matchedDisplayHeight = h
+            if resolutionPreset == .matchDisplay && !isLoadingPreferences && !isConnected && !isConnecting {
+                handleVideoModeSettingChanged()
+            }
+        }
+    }
+
     init() {
+        refreshMatchedDisplayDimensions()
         loadPreferences()
         metalView.core = core
         metalView.autoRelativeMouseEnabled = autoRelativeMouseEnabled
         metalView.setTripleBufferingEnabled(tripleBufferingEnabled)
+        metalView.setPreserveAspectRatio(preserveAspectRatio)
         metalView.onRelativeModeChanged = { [weak self] active in
             Task { @MainActor in
                 self?.relativeMouseActive = active
@@ -521,6 +619,9 @@ final class StreamSession: ObservableObject {
         }
         if defaults.object(forKey: PrefsKey.autoFullScreenOnConnect) != nil {
             autoFullScreenOnConnect = defaults.bool(forKey: PrefsKey.autoFullScreenOnConnect)
+        }
+        if defaults.object(forKey: PrefsKey.preserveAspectRatio) != nil {
+            preserveAspectRatio = defaults.bool(forKey: PrefsKey.preserveAspectRatio)
         }
         if defaults.object(forKey: PrefsKey.tripleBufferingEnabled) != nil {
             tripleBufferingEnabled = defaults.bool(forKey: PrefsKey.tripleBufferingEnabled)
@@ -982,6 +1083,9 @@ final class StreamSession: ObservableObject {
     }
 
     var effectiveDimensions: (UInt16, UInt16) {
+        if resolutionPreset == .matchDisplay {
+            return (matchedDisplayWidth, matchedDisplayHeight)
+        }
         if let preset = resolutionPreset.dimensions {
             return preset
         }
@@ -1047,6 +1151,10 @@ final class StreamSession: ObservableObject {
         metalView.swapCommandToCtrl = swapCommandToCtrl
         metalView.autoRelativeMouseEnabled = autoRelativeMouseEnabled
         metalView.setTripleBufferingEnabled(tripleBufferingEnabled)
+        metalView.setPreserveAspectRatio(preserveAspectRatio)
+        if resolutionPreset == .matchDisplay {
+            refreshMatchedDisplayDimensions()
+        }
         warmStandbyHost = nil
         warmStandbyExpiresAt = nil
         isConnecting = true
@@ -1058,7 +1166,7 @@ final class StreamSession: ObservableObject {
         let reqBitrate = Int(bitrateMbps)
         let configC = buildConfigC()
         ClientLogger.shared.info(
-            "Connecting to \(targetHost):48990 (mode=\(reqW)x\(reqH)@\(reqFps)Hz bitrate=\(reqBitrate)Mbps fec=\(fecPercent)% hdr=\(hdrEnabled) vdd=\(useVirtualDisplay)/keep=\(keepVirtualDisplayOnDisconnect) tripleBuf=\(tripleBufferingEnabled))"
+            "Connecting to \(targetHost):48990 (mode=\(reqW)x\(reqH)@\(reqFps)Hz bitrate=\(reqBitrate)Mbps fec=\(fecPercent)% hdr=\(hdrEnabled) vdd=\(useVirtualDisplay)/keep=\(keepVirtualDisplayOnDisconnect) tripleBuf=\(tripleBufferingEnabled) aspect=\(preserveAspectRatio))"
         )
 
         let view = metalView

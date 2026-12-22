@@ -9,12 +9,17 @@ private let kMetalShaderSource = """
 #include <metal_stdlib>
 using namespace metal;
 
+struct VertexUniforms {
+    float2 scale;
+};
+
 struct VertexOut {
     float4 position [[position]];
     float2 texCoord;
 };
 
-vertex VertexOut nnVertexShader(uint vid [[vertex_id]]) {
+vertex VertexOut nnVertexShader(uint vid [[vertex_id]],
+                                constant VertexUniforms &vu [[buffer(0)]]) {
     const float2 pos[4] = {
         float2(-1.0, -1.0),
         float2( 1.0, -1.0),
@@ -28,7 +33,7 @@ vertex VertexOut nnVertexShader(uint vid [[vertex_id]]) {
         float2(1.0, 0.0)
     };
     VertexOut out;
-    out.position = float4(pos[vid], 0.0, 1.0);
+    out.position = float4(pos[vid] * vu.scale, 0.0, 1.0);
     out.texCoord = uv[vid];
     return out;
 }
@@ -105,6 +110,11 @@ fragment float4 nnFragmentShader(VertexOut in [[stage_in]],
 }
 """
 
+private struct VertexUniformsSwift {
+    var scaleX: Float
+    var scaleY: Float
+}
+
 private struct RenderUniformsSwift {
     var isHdr10: UInt32
     var sdrWhiteNits: Float
@@ -139,12 +149,26 @@ final class MetalStreamNSView: NSView {
     private let colorLock = NSLock()
     private var sdrWhiteNits: Float = 80.0
     private var brightnessScale: Float = 1.0
+    private var preserveAspectRatio: Bool = true
+    private var renderPreserveAspectRatio: Bool = true
 
     func updateColorCalibration(sdrWhiteNits: Float, brightnessScale: Float) {
         colorLock.lock()
         self.sdrWhiteNits = max(40.0, sdrWhiteNits)
         self.brightnessScale = max(0.5, min(2.0, brightnessScale))
         colorLock.unlock()
+    }
+
+    func setPreserveAspectRatio(_ enabled: Bool) {
+        let changed = (preserveAspectRatio != enabled)
+        preserveAspectRatio = enabled
+        colorLock.lock()
+        renderPreserveAspectRatio = enabled
+        colorLock.unlock()
+        if changed, let core = core, core.isConnected {
+            // Trigger an immediate frame refresh so static desktops reflect the toggle right away.
+            core.requestIdr()
+        }
     }
 
     func setTripleBufferingEnabled(_ enabled: Bool) {
@@ -536,7 +560,8 @@ final class MetalStreamNSView: NSView {
 
                 let rpd = MTLRenderPassDescriptor()
                 rpd.colorAttachments[0].texture = drawable.texture
-                rpd.colorAttachments[0].loadAction = .dontCare
+                rpd.colorAttachments[0].loadAction = .clear
+                rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0)
                 rpd.colorAttachments[0].storeAction = .store
 
                 if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) {
@@ -546,9 +571,26 @@ final class MetalStreamNSView: NSView {
                         sdrWhiteNits: sdrWhiteNits,
                         brightnessScale: brightnessScale
                     )
+                    let keepAspect = renderPreserveAspectRatio
                     colorLock.unlock()
 
+                    var scaleX: Float = 1.0
+                    var scaleY: Float = 1.0
+                    let texW = drawable.texture.width
+                    let texH = drawable.texture.height
+                    if keepAspect && yW > 0 && yH > 0 && texW > 0 && texH > 0 {
+                        let videoAspect = Float(yW) / Float(yH)
+                        let drawableAspect = Float(texW) / Float(texH)
+                        if drawableAspect > videoAspect + 1e-4 {
+                            scaleX = videoAspect / drawableAspect
+                        } else if videoAspect > drawableAspect + 1e-4 {
+                            scaleY = drawableAspect / videoAspect
+                        }
+                    }
+                    var vertexUniforms = VertexUniformsSwift(scaleX: scaleX, scaleY: scaleY)
+
                     enc.setRenderPipelineState(pipelineState)
+                    enc.setVertexBytes(&vertexUniforms, length: MemoryLayout<VertexUniformsSwift>.size, index: 0)
                     enc.setFragmentTexture(yTex, index: 0)
                     enc.setFragmentTexture(uvTex, index: 1)
                     enc.setFragmentBytes(&uniforms, length: MemoryLayout<RenderUniformsSwift>.size, index: 0)
@@ -689,16 +731,38 @@ final class MetalStreamNSView: NSView {
         }
     }
 
+    private func videoContentRect() -> CGRect {
+        guard preserveAspectRatio,
+              videoWidth > 0, videoHeight > 0,
+              bounds.width > 0, bounds.height > 0 else {
+            return bounds
+        }
+        let videoAspect = CGFloat(videoWidth) / CGFloat(videoHeight)
+        let viewAspect = bounds.width / bounds.height
+        if viewAspect > videoAspect + 1e-4 {
+            let drawW = bounds.height * videoAspect
+            return CGRect(x: (bounds.width - drawW) * 0.5, y: 0, width: drawW, height: bounds.height)
+        } else if videoAspect > viewAspect + 1e-4 {
+            let drawH = bounds.width / videoAspect
+            return CGRect(x: 0, y: (bounds.height - drawH) * 0.5, width: bounds.width, height: drawH)
+        }
+        return bounds
+    }
+
     private func warpLocalCursor(toNormalized ptNorm: CGPoint) {
+        let rect = videoContentRect()
         guard let win = window,
-              bounds.width > 0,
-              bounds.height > 0,
+              rect.width > 0,
+              rect.height > 0,
               let primaryScreen = NSScreen.screens.first else {
             return
         }
         let nx = max(0.0, min(1.0, ptNorm.x))
         let ny = max(0.0, min(1.0, ptNorm.y))
-        let viewPt = NSPoint(x: nx * bounds.width, y: (1.0 - ny) * bounds.height)
+        let viewPt = NSPoint(
+            x: rect.minX + nx * rect.width,
+            y: rect.minY + (1.0 - ny) * rect.height
+        )
         let winPt = convert(viewPt, to: nil)
         let screenPt = win.convertPoint(toScreen: winPt)
         let cgPt = CGPoint(x: screenPt.x, y: primaryScreen.frame.height - screenPt.y)
@@ -836,10 +900,11 @@ final class MetalStreamNSView: NSView {
             }
         } else {
             let pt = convert(event.locationInWindow, from: nil)
-            guard bounds.width > 0, bounds.height > 0 else { return }
-            let nx = max(0.0, min(1.0, pt.x / bounds.width))
+            let rect = videoContentRect()
+            guard rect.width > 0, rect.height > 0 else { return }
+            let nx = max(0.0, min(1.0, (pt.x - rect.minX) / rect.width))
             // Flip Y because AppKit origin is bottom-left while Windows screen origin is top-left.
-            let ny = max(0.0, min(1.0, 1.0 - (pt.y / bounds.height)))
+            let ny = max(0.0, min(1.0, 1.0 - ((pt.y - rect.minY) / rect.height)))
             core.sendMouseAbsX(UInt16((nx * 65535.0).rounded()),
                                y: UInt16((ny * 65535.0).rounded()))
         }

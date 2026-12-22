@@ -157,7 +157,7 @@ struct DeviceSidebarView: View {
                     .foregroundStyle(isSelected ? theme.inkSecondary : theme.inkMuted)
                     .lineLimit(1)
 
-                Text(device.modeSummary)
+                Text(device.modeSummary(l10n: l10n))
                     .font(.system(size: 10.5, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(theme.inkMuted)

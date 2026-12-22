@@ -331,6 +331,7 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
 
     var shortResolutionTag: String {
         switch resolutionPreset {
+        case .matchDisplay: return "Match"
         case .xdr5K: return "5K"
         case .uhd4K: return "4K"
         case .qhd2K: return "2K"
@@ -341,5 +342,10 @@ struct DeviceProfile: Identifiable, Codable, Equatable {
 
     var modeSummary: String {
         "\(shortResolutionTag) · \(targetFps)Hz · \(hdrEnabled ? "HDR" : "SDR")"
+    }
+
+    func modeSummary(l10n: L10n) -> String {
+        let tag = (resolutionPreset == .matchDisplay) ? l10n.presetMatchDisplayShort : shortResolutionTag
+        return "\(tag) · \(targetFps)Hz · \(hdrEnabled ? "HDR" : "SDR")"
     }
 }

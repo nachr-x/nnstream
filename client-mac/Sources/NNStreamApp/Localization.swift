@@ -58,6 +58,7 @@ struct L10n {
     var menuRequestIdr: String { t("强制刷新关键帧 (IDR)", "Request Keyframe (IDR)") }
     var menuClipboardSync: String { t("双向剪贴板同步", "Bidirectional Clipboard Sync") }
     var menuAutoFullScreen: String { t("连接后自动全屏", "Auto Full Screen on Connect") }
+    var menuPreserveAspectRatio: String { t("保持画面比例", "Preserve Aspect Ratio") }
     var menuTripleBuffering: String { t("Metal 三缓冲平滑", "Metal Triple Buffering") }
     var menuOpenLog: String { t("打开运行日志", "Open Log File") }
     var menuEnterFullScreen: String { t("进入全屏", "Enter Full Screen") }
@@ -177,6 +178,13 @@ struct L10n {
     var labelCustomSize: String { t("自定义宽高", "Custom Size") }
     var placeholderWidth: String { t("宽", "Width") }
     var placeholderHeight: String { t("高", "Height") }
+    var presetMatchDisplay: String { t("匹配当前屏幕", "Match Current Display") }
+    var presetMatchDisplayShort: String { t("匹配屏幕", "Match") }
+    func presetMatchDisplayWithSize(width: UInt16, height: UInt16) -> String {
+        isChinese
+            ? "匹配当前屏幕 (\(width)×\(height))"
+            : "Match Display (\(width)×\(height))"
+    }
     var presetCustom: String { t("自定义分辨率", "Custom Resolution") }
 
     var labelFec: String { t("抗丢包 FEC 冗余", "FEC Redundancy") }

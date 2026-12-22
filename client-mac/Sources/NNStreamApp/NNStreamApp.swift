@@ -176,7 +176,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
-        appLifecycleObservers = [activeObs, resignObs, hideObs, unhideObs, menuAddObs]
+        let screenParamsObs = nc.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.session?.refreshMatchedDisplayDimensions(for: self?.resolveMainWindow()?.screen)
+            }
+        }
+        appLifecycleObservers = [activeObs, resignObs, hideObs, unhideObs, menuAddObs, screenParamsObs]
     }
 
     private func removeAppLifecycleObservers() {
@@ -291,13 +300,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 }
             }
+            let changeScreenObs = nc.addObserver(
+                forName: NSWindow.didChangeScreenNotification,
+                object: window,
+                queue: .main
+            ) { [weak self, weak window] _ in
+                Task { @MainActor in
+                    self?.session?.refreshMatchedDisplayDimensions(for: window?.screen)
+                }
+            }
             windowObservers.append(contentsOf: [
                 fullScreenWillEnterObs,
                 fullScreenEnterObs,
                 fullScreenWillExitObs,
                 fullScreenDidExitObs,
+                changeScreenObs,
             ])
         }
+        session?.refreshMatchedDisplayDimensions(for: window.screen)
         session?.isFullScreen = window.styleMask.contains(.fullScreen)
         hookCloseButton(for: window)
     }
@@ -924,6 +944,7 @@ final class MenuCommandState: ObservableObject {
     @Published private(set) var muteHostAudio: Bool
     @Published private(set) var hostHasVirtualAudio: Bool
     @Published private(set) var autoFullScreenOnConnect: Bool
+    @Published private(set) var preserveAspectRatio: Bool
     @Published private(set) var tripleBufferingEnabled: Bool
 
     let session: StreamSession
@@ -945,6 +966,7 @@ final class MenuCommandState: ObservableObject {
         self.muteHostAudio = session.muteHostAudio
         self.hostHasVirtualAudio = session.hostHasVirtualAudio
         self.autoFullScreenOnConnect = session.autoFullScreenOnConnect
+        self.preserveAspectRatio = session.preserveAspectRatio
         self.tripleBufferingEnabled = session.tripleBufferingEnabled
 
         session.$appLanguage.removeDuplicates().dropFirst()
@@ -967,6 +989,8 @@ final class MenuCommandState: ObservableObject {
             .sink { [weak self] in self?.hostHasVirtualAudio = $0 }.store(in: &cancellables)
         session.$autoFullScreenOnConnect.removeDuplicates().dropFirst()
             .sink { [weak self] in self?.autoFullScreenOnConnect = $0 }.store(in: &cancellables)
+        session.$preserveAspectRatio.removeDuplicates().dropFirst()
+            .sink { [weak self] in self?.preserveAspectRatio = $0 }.store(in: &cancellables)
         session.$tripleBufferingEnabled.removeDuplicates().dropFirst()
             .sink { [weak self] in self?.tripleBufferingEnabled = $0 }.store(in: &cancellables)
     }
@@ -1078,6 +1102,17 @@ struct NNStreamApp: App {
                     isOn: Binding(
                         get: { menuState.autoFullScreenOnConnect },
                         set: { session.autoFullScreenOnConnect = $0 }
+                    )
+                )
+
+                Toggle(
+                    l10n.menuPreserveAspectRatio,
+                    isOn: Binding(
+                        get: { menuState.preserveAspectRatio },
+                        set: { enabled in
+                            session.preserveAspectRatio = enabled
+                            ClientLogger.shared.info("Preserve aspect ratio set to \(enabled ? "ON (letterbox)" : "OFF (stretch)")")
+                        }
                     )
                 )
 
