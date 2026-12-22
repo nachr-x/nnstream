@@ -260,6 +260,7 @@ final class StreamSession: ObservableObject {
     @Published var isConnected: Bool = false
     @Published var isConnecting: Bool = false
     @Published var isFullScreen: Bool = false
+    @Published var isTransitioningToHome: Bool = false
     @Published var hostSupportsClipboardText: Bool = false
     @Published var hostHasVirtualAudio: Bool = false
     @Published var wakePhasesByDevice: [UUID: WakePhase] = [:]
@@ -285,6 +286,10 @@ final class StreamSession: ObservableObject {
     let clipboardSync = ClipboardSyncManager()
 
     private var decoder: VideoDecoder?
+    private let connectionLifecycleQueue = DispatchQueue(
+        label: "nnstream.connection.lifecycle",
+        qos: .userInitiated
+    )
     private var statsTimer: Timer?
     private var connectAttemptId: UInt64 = 0
     private var wakeAttemptIdsByDevice: [UUID: UInt64] = [:]
@@ -1191,6 +1196,7 @@ final class StreamSession: ObservableObject {
         }
         warmStandbyHost = nil
         warmStandbyExpiresAt = nil
+        isTransitioningToHome = false
         isConnecting = true
         connectAttemptId &+= 1
         let attemptId = connectAttemptId
@@ -1282,11 +1288,12 @@ final class StreamSession: ObservableObject {
 
         core.onDisconnected = { [weak self] reason in
             Task { @MainActor in
-                self?.cleanupAfterDisconnect(message: reason)
+                guard let self = self, self.connectAttemptId == attemptId else { return }
+                self.cleanupAfterDisconnect(message: reason, tearDownMediaSynchronously: false)
             }
         }
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        connectionLifecycleQueue.async { [weak self] in
             var connectError: Error?
             do {
                 try clientCore.connect(
@@ -1308,7 +1315,9 @@ final class StreamSession: ObservableObject {
                 }
                 guard self.connectAttemptId == attemptId else {
                     if connectError == nil {
-                        clientCore.disconnect()
+                        self.connectionLifecycleQueue.async {
+                            clientCore.disconnect()
+                        }
                     }
                     return
                 }
@@ -1430,12 +1439,33 @@ final class StreamSession: ObservableObject {
         }
     }
 
-    func disconnect(forceRestoreDisplay: Bool = false) {
+    func disconnect(forceRestoreDisplay: Bool = false, synchronous: Bool = false) {
         connectAttemptId &+= 1
         isConnecting = false
         metalView.releaseAllPressedKeys()
-        core.disconnect(withForceRestoreDisplay: forceRestoreDisplay)
-        cleanupAfterDisconnect(message: l10n.statusDisconnected, forceRestoreDisplay: forceRestoreDisplay)
+        if synchronous {
+            core.disconnect(withForceRestoreDisplay: forceRestoreDisplay)
+            cleanupAfterDisconnect(
+                message: l10n.statusDisconnected,
+                forceRestoreDisplay: forceRestoreDisplay,
+                tearDownMediaSynchronously: true
+            )
+        } else {
+            let clientCore = core
+            let player = audioPlayer
+            let oldDecoder = decoder
+            decoder = nil
+            cleanupAfterDisconnect(
+                message: l10n.statusDisconnected,
+                forceRestoreDisplay: forceRestoreDisplay,
+                tearDownMediaSynchronously: false
+            )
+            connectionLifecycleQueue.async {
+                player.stop()
+                clientCore.disconnect(withForceRestoreDisplay: forceRestoreDisplay)
+                oldDecoder?.invalidate()
+            }
+        }
     }
 
     func forceRestoreWarmVirtualDisplayIfNeeded(completion: @escaping @MainActor () -> Void) {
@@ -1457,7 +1487,11 @@ final class StreamSession: ObservableObject {
         }
     }
 
-    private func cleanupAfterDisconnect(message: String, forceRestoreDisplay: Bool = false) {
+    private func cleanupAfterDisconnect(
+        message: String,
+        forceRestoreDisplay: Bool = false,
+        tearDownMediaSynchronously: Bool = false
+    ) {
         let wasConnected = isConnected
         if wasConnected {
             ClientLogger.shared.info("Session ended: \(message)")
@@ -1481,13 +1515,25 @@ final class StreamSession: ObservableObject {
         statsTimer = nil
         metalView.releaseAllPressedKeys()
         metalView.resetCursorState()
-        audioPlayer.stop()
+        if tearDownMediaSynchronously {
+            audioPlayer.stop()
+            decoder?.invalidate()
+            decoder = nil
+        } else if let oldDecoder = decoder {
+            let player = audioPlayer
+            decoder = nil
+            connectionLifecycleQueue.async {
+                player.stop()
+                oldDecoder.invalidate()
+            }
+        }
         gamepadManager.detach()
         clipboardSync.stop()
         hostSupportsClipboardText = false
         hostHasVirtualAudio = false
-        decoder?.invalidate()
-        decoder = nil
+        if wasConnected && !tearDownMediaSynchronously {
+            isTransitioningToHome = true
+        }
         isConnected = false
         showStatsPopover = false
         statusMessage = message

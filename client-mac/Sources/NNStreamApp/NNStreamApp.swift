@@ -1,11 +1,15 @@
 import AppKit
 import Combine
 import NNStreamCoreBridge
+import QuartzCore
 import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let closeWindowMenuItemTag = 48990
+    private static let homeWindowSize = NSSize(width: 1080, height: 740)
+    private static let streamMinWindowSize = NSSize(width: 640, height: 360)
+    private static let streamWindowFramePrefsKey = "nn.streamWindowFrame"
 
     weak var session: StreamSession?
     private weak var mainWindow: NSWindow?
@@ -19,6 +23,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pendingEnterFullScreenAfterExit = false
     private var isTerminatingApp = false
     private var justDismissedCloseSheet = false
+    private var isUpdatingWindowMode = false
+    private var lastHomeWindowOrigin: NSPoint?
+    private var lastHomeWindowSize: NSSize?
+    private var homeTransitionGeneration: UInt64 = 0
+    private var didApplyStreamWindowFrameForCurrentSession = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Prevent AppKit from auto-injecting Dictation / Emoji items into the trimmed Edit menu.
@@ -86,7 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             session.stopAllWakeMonitoring(clearStatus: true)
             session.stopPresenceMonitoring()
             if session.isConnected {
-                session.disconnect(forceRestoreDisplay: true)
+                session.disconnect(forceRestoreDisplay: true, synchronous: true)
             }
         }
         removeWindowObservers()
@@ -292,6 +301,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             return
                         }
                     }
+                    if self.session?.isConnected != true {
+                        self.transitionWindowToHome(for: win)
+                    } else if let session = self.session, !self.didApplyStreamWindowFrameForCurrentSession {
+                        self.applyStreamWindowFrame(for: win, session: session)
+                    }
                     if let session = self.session,
                        session.isConnected,
                        win.attachedSheet == nil,
@@ -310,17 +324,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self?.session?.refreshMatchedDisplayDimensions(for: window?.screen)
                 }
             }
+            let resizeObs = nc.addObserver(
+                forName: NSWindow.didResizeNotification,
+                object: window,
+                queue: .main
+            ) { [weak self, weak window] _ in
+                Task { @MainActor in
+                    guard let self = self, let win = window else { return }
+                    self.recordStreamWindowFrameIfApplicable(win)
+                }
+            }
+            let moveObs = nc.addObserver(
+                forName: NSWindow.didMoveNotification,
+                object: window,
+                queue: .main
+            ) { [weak self, weak window] _ in
+                Task { @MainActor in
+                    guard let self = self, let win = window else { return }
+                    self.recordStreamWindowFrameIfApplicable(win)
+                }
+            }
             windowObservers.append(contentsOf: [
                 fullScreenWillEnterObs,
                 fullScreenEnterObs,
                 fullScreenWillExitObs,
                 fullScreenDidExitObs,
                 changeScreenObs,
+                resizeObs,
+                moveObs,
             ])
         }
         session?.refreshMatchedDisplayDimensions(for: window.screen)
         session?.isFullScreen = window.styleMask.contains(.fullScreen)
         hookCloseButton(for: window)
+        if session?.isConnected != true
+            && !window.styleMask.contains(.fullScreen)
+            && !isEnteringFullScreen
+            && !isExitingFullScreen {
+            applyHomeWindowMode(for: window, restoreFrame: false)
+        }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -661,16 +703,246 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Toggles macOS native full screen for the main window on both home screen and active streams.
+    /// Toggles macOS native full screen for active streams (or exits full screen if already in it).
     func toggleFullScreen() {
         guard !isShowingCloseAlert && !isShowingQuitAlert && !isTerminatingApp else { return }
         guard !isEnteringFullScreen && !isExitingFullScreen else { return }
         guard let win = resolveMainWindow(), win.attachedSheet == nil else { return }
+        guard session?.isConnected == true || win.styleMask.contains(.fullScreen) else { return }
 
         if let session = session, session.isConnected {
             session.metalView.releaseAllPressedKeys()
         }
         win.toggleFullScreen(nil)
+    }
+
+    func handleStreamConnected(session: StreamSession) {
+        homeTransitionGeneration &+= 1
+        session.isTransitioningToHome = false
+        guard let win = resolveMainWindow() else { return }
+        didApplyStreamWindowFrameForCurrentSession = false
+        if !win.styleMask.contains(.fullScreen) && !isEnteringFullScreen && !isExitingFullScreen {
+            lastHomeWindowOrigin = win.frame.origin
+            lastHomeWindowSize = win.frame.size
+        }
+
+        isUpdatingWindowMode = true
+        win.styleMask.insert(.resizable)
+        win.contentMinSize = Self.streamMinWindowSize
+        win.contentMaxSize = NSSize(
+            width: CGFloat(Float.greatestFiniteMagnitude),
+            height: CGFloat(Float.greatestFiniteMagnitude)
+        )
+        win.collectionBehavior.remove(.fullScreenNone)
+        win.collectionBehavior.insert(.fullScreenPrimary)
+        win.standardWindowButton(.zoomButton)?.isEnabled = true
+        isUpdatingWindowMode = false
+
+        if session.autoFullScreenOnConnect {
+            enterFullScreenIfNeeded()
+        } else if !win.styleMask.contains(.fullScreen) && !isEnteringFullScreen {
+            applyStreamWindowFrame(for: win, session: session)
+        }
+    }
+
+    func handleStreamDisconnected() {
+        homeTransitionGeneration &+= 1
+        didApplyStreamWindowFrameForCurrentSession = false
+        guard let win = resolveMainWindow() else {
+            session?.isTransitioningToHome = false
+            return
+        }
+        if win.styleMask.contains(.fullScreen) || isEnteringFullScreen {
+            exitFullScreenIfNeeded()
+        } else if !isExitingFullScreen {
+            transitionWindowToHome(for: win)
+        }
+    }
+
+    private func computeHomeTargetFrame(for window: NSWindow, restoreFrame: Bool) -> NSRect {
+        let targetSize: NSSize
+        if restoreFrame, let savedSize = lastHomeWindowSize,
+           savedSize.width >= 1000, savedSize.height >= 680 {
+            targetSize = savedSize
+        } else if window.minSize.width >= 1000 && window.minSize.height >= 680
+            && abs(window.minSize.width - window.maxSize.width) < 1
+            && abs(window.minSize.height - window.maxSize.height) < 1 {
+            targetSize = window.minSize
+        } else {
+            targetSize = window.frameRect(
+                forContentRect: NSRect(origin: .zero, size: Self.homeWindowSize)
+            ).size
+        }
+
+        let origin: NSPoint
+        if restoreFrame, let savedOrigin = lastHomeWindowOrigin {
+            origin = savedOrigin
+        } else {
+            origin = NSPoint(
+                x: (window.frame.midX - targetSize.width * 0.5).rounded(),
+                y: (window.frame.midY - targetSize.height * 0.5).rounded()
+            )
+        }
+        let rawFrame = NSRect(origin: origin, size: targetSize)
+        let targetScreen = NSScreen.screens.first(where: {
+            $0.visibleFrame.contains(NSPoint(x: rawFrame.midX, y: rawFrame.midY))
+        }) ?? window.screen ?? NSScreen.main
+        return targetScreen.map { clampedFrame(rawFrame, toVisibleFrame: $0.visibleFrame) } ?? rawFrame
+    }
+
+    private func transitionWindowToHome(for window: NSWindow) {
+        guard let session = session, !session.isConnected else { return }
+        guard !window.styleMask.contains(.fullScreen) && !isEnteringFullScreen && !isExitingFullScreen else {
+            return
+        }
+
+        homeTransitionGeneration &+= 1
+        let gen = homeTransitionGeneration
+        let targetFrame = computeHomeTargetFrame(for: window, restoreFrame: true)
+
+        let revealHome: @MainActor () -> Void = { [weak self, weak window] in
+            guard let self = self,
+                  let win = window,
+                  self.homeTransitionGeneration == gen,
+                  let session = self.session,
+                  !session.isConnected else {
+                return
+            }
+            withAnimation(.easeOut(duration: 0.18)) {
+                session.isTransitioningToHome = false
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak self, weak win] in
+                guard let self = self,
+                      let win = win,
+                      self.homeTransitionGeneration == gen,
+                      self.session?.isConnected != true,
+                      self.session?.isTransitioningToHome != true else {
+                    return
+                }
+                self.applyHomeWindowMode(for: win, restoreFrame: false)
+            }
+        }
+
+        let needsAnimation = abs(window.frame.minX - targetFrame.minX) > 2
+            || abs(window.frame.minY - targetFrame.minY) > 2
+            || abs(window.frame.width - targetFrame.width) > 2
+            || abs(window.frame.height - targetFrame.height) > 2
+
+        if needsAnimation {
+            isUpdatingWindowMode = true
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.22
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                context.allowsImplicitAnimation = true
+                window.animator().setFrame(targetFrame, display: true)
+            }, completionHandler: { [weak self, weak window] in
+                Task { @MainActor in
+                    guard let self = self, let win = window else { return }
+                    self.isUpdatingWindowMode = false
+                    guard self.homeTransitionGeneration == gen else { return }
+                    _ = win
+                    revealHome()
+                }
+            })
+        } else {
+            revealHome()
+        }
+    }
+
+    private func applyHomeWindowMode(for window: NSWindow, restoreFrame: Bool) {
+        guard !window.styleMask.contains(.fullScreen) && !isEnteringFullScreen && !isExitingFullScreen else {
+            return
+        }
+        isUpdatingWindowMode = true
+        defer { isUpdatingWindowMode = false }
+
+        let targetFrame = computeHomeTargetFrame(for: window, restoreFrame: restoreFrame)
+        let targetSize = targetFrame.size
+        window.styleMask.remove(.resizable)
+        window.collectionBehavior.remove(.fullScreenPrimary)
+        window.collectionBehavior.insert(.fullScreenNone)
+        window.standardWindowButton(.zoomButton)?.isEnabled = false
+
+        let needsFrameUpdate = restoreFrame
+            || abs(window.frame.width - targetSize.width) > 1
+            || abs(window.frame.height - targetSize.height) > 1
+        if needsFrameUpdate {
+            window.setFrame(targetFrame, display: true, animate: false)
+        }
+    }
+
+    private func applyStreamWindowFrame(for window: NSWindow, session: StreamSession) {
+        guard !window.styleMask.contains(.fullScreen) && !isEnteringFullScreen && !isExitingFullScreen else {
+            return
+        }
+        didApplyStreamWindowFrameForCurrentSession = true
+        isUpdatingWindowMode = true
+        defer { isUpdatingWindowMode = false }
+
+        let targetFrame: NSRect
+        if let savedStr = UserDefaults.standard.string(forKey: Self.streamWindowFramePrefsKey) {
+            let saved = NSRectFromString(savedStr)
+            if saved.width >= Self.streamMinWindowSize.width && saved.height >= Self.streamMinWindowSize.height {
+                let targetScreen = NSScreen.screens.first(where: {
+                    $0.visibleFrame.contains(NSPoint(x: saved.midX, y: saved.midY))
+                }) ?? window.screen ?? NSScreen.main
+                targetFrame = targetScreen.map { clampedFrame(saved, toVisibleFrame: $0.visibleFrame) } ?? saved
+            } else {
+                targetFrame = defaultStreamWindowFrame(for: window, session: session)
+            }
+        } else {
+            targetFrame = defaultStreamWindowFrame(for: window, session: session)
+        }
+
+        window.setFrame(targetFrame, display: true, animate: false)
+    }
+
+    private func defaultStreamWindowFrame(for window: NSWindow, session: StreamSession) -> NSRect {
+        let (w, h) = session.effectiveDimensions
+        let aspect = (w > 0 && h > 0) ? CGFloat(w) / CGFloat(h) : (16.0 / 9.0)
+        let visible = (window.screen ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        var targetW = min(1280.0, visible.width * 0.80)
+        var targetH = targetW / aspect
+        if targetH > visible.height * 0.82 {
+            targetH = visible.height * 0.82
+            targetW = targetH * aspect
+        }
+        targetW = max(Self.streamMinWindowSize.width, min(visible.width, targetW.rounded()))
+        targetH = max(Self.streamMinWindowSize.height, min(visible.height, targetH.rounded()))
+
+        let origin = NSPoint(
+            x: (window.frame.midX - targetW * 0.5).rounded(),
+            y: (window.frame.midY - targetH * 0.5).rounded()
+        )
+        return clampedFrame(
+            NSRect(origin: origin, size: NSSize(width: targetW, height: targetH)),
+            toVisibleFrame: visible
+        )
+    }
+
+    private func recordStreamWindowFrameIfApplicable(_ window: NSWindow) {
+        guard !isUpdatingWindowMode
+            && !isEnteringFullScreen
+            && !isExitingFullScreen
+            && !window.styleMask.contains(.fullScreen) else {
+            return
+        }
+        guard session?.isConnected == true else { return }
+        guard window.frame.width >= Self.streamMinWindowSize.width - 1
+            && window.frame.height >= Self.streamMinWindowSize.height - 1 else {
+            return
+        }
+        UserDefaults.standard.set(NSStringFromRect(window.frame), forKey: Self.streamWindowFramePrefsKey)
+    }
+
+    private func clampedFrame(_ rect: NSRect, toVisibleFrame visible: NSRect) -> NSRect {
+        let width = min(rect.width, visible.width)
+        let height = min(rect.height, visible.height)
+        let x = max(visible.minX, min(visible.maxX - width, rect.minX))
+        let y = max(visible.minY, min(visible.maxY - height, rect.minY))
+        return NSRect(x: x.rounded(), y: y.rounded(), width: width.rounded(), height: height.rounded())
     }
 
     /// Automatically enters macOS native full screen when a stream connects and the global option is enabled.
@@ -769,8 +1041,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         win.toggleFullScreen(nil)
 
         // Safety reset in case AppKit declines or drops the exit full-screen transition.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            self?.isExitingFullScreen = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self, weak win] in
+            guard let self = self else { return }
+            self.isExitingFullScreen = false
+            if let win = win,
+               self.session?.isConnected != true,
+               self.session?.isTransitioningToHome == true,
+               !win.styleMask.contains(.fullScreen) {
+                self.transitionWindowToHome(for: win)
+            }
         }
     }
 
@@ -802,7 +1081,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.isTerminatingApp = true
                 ClientLogger.shared.info("User confirmed quit: tearing down stream and forcing immediate virtual display restore")
                 if let session = self.session, session.isConnected {
-                    session.disconnect(forceRestoreDisplay: true)
+                    session.disconnect(forceRestoreDisplay: true, synchronous: true)
                     self.isShowingQuitAlert = false
                     NSApp.reply(toApplicationShouldTerminate: true)
                 } else if let session = self.session, session.hasPendingWarmVirtualDisplay {
@@ -1015,7 +1294,6 @@ struct NNStreamApp: App {
         let l10n = menuState.l10n
         WindowGroup("nnStream") {
             ContentView(session: session, appDelegate: appDelegate)
-                .frame(minWidth: 960, minHeight: 620)
                 .onAppear {
                     NSApp.setActivationPolicy(.regular)
                     NSApp.activate(ignoringOtherApps: true)
@@ -1026,6 +1304,7 @@ struct NNStreamApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1080, height: 740)
+        .windowResizability(.contentSize)
         .commands {
             // Remove unused default SwiftUI command groups for this single-session streaming app.
             CommandGroup(replacing: .newItem) {}
@@ -1079,6 +1358,7 @@ struct NNStreamApp: App {
                     appDelegate.toggleFullScreen()
                 }
                 .keyboardShortcut("f", modifiers: [.control, .command])
+                .disabled(!menuState.isConnected && !menuState.isFullScreen)
 
                 Toggle(
                     l10n.menuShowHud,
@@ -1212,7 +1492,7 @@ struct ContentView: View {
     private var l10n: L10n { session.l10n }
 
     var body: some View {
-        Group {
+        ZStack {
             if session.isConnected {
                 ZStack(alignment: .topLeading) {
                     MetalStreamView(viewRef: session.metalView)
@@ -1254,6 +1534,22 @@ struct ContentView: View {
                     }
                 }
                 .background(Color.black.ignoresSafeArea())
+                .frame(
+                    minWidth: 640,
+                    maxWidth: .infinity,
+                    minHeight: 360,
+                    maxHeight: .infinity
+                )
+            } else if session.isTransitioningToHome {
+                Color.black
+                    .ignoresSafeArea()
+                    .frame(
+                        minWidth: 640,
+                        maxWidth: .infinity,
+                        minHeight: 360,
+                        maxHeight: .infinity
+                    )
+                    .transition(.opacity)
             } else {
                 HomeSetupView(
                     session: session,
@@ -1262,6 +1558,15 @@ struct ContentView: View {
                     gamepadManager: session.gamepadManager,
                     appDelegate: appDelegate
                 )
+                .frame(
+                    minWidth: 1080,
+                    idealWidth: 1080,
+                    maxWidth: session.isFullScreen ? .infinity : 1080,
+                    minHeight: 740,
+                    idealHeight: 740,
+                    maxHeight: session.isFullScreen ? .infinity : 740
+                )
+                .transition(.opacity)
             }
         }
         .navigationTitle(session.isConnected ? "nnStream · \(session.activeSessionDisplayName)" : "nnStream")
@@ -1275,10 +1580,10 @@ struct ContentView: View {
             session.statusBar.update(connected: connected, session: session)
             DispatchQueue.main.async {
                 appDelegate.pruneMainMenu()
-                if !wasConnected && connected && session.autoFullScreenOnConnect {
-                    appDelegate.enterFullScreenIfNeeded()
+                if !wasConnected && connected {
+                    appDelegate.handleStreamConnected(session: session)
                 } else if wasConnected && !connected {
-                    appDelegate.exitFullScreenIfNeeded()
+                    appDelegate.handleStreamDisconnected()
                 }
             }
         }
