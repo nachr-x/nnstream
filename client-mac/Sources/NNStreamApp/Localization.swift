@@ -61,6 +61,7 @@ struct L10n {
     var menuPreserveAspectRatio: String { t("保持画面比例", "Preserve Aspect Ratio") }
     var menuTripleBuffering: String { t("Metal 三缓冲平滑", "Metal Triple Buffering") }
     var menuOpenLog: String { t("打开运行日志", "Open Log File") }
+    var menuGlobalSettings: String { t("全局设置…", "Global Settings…") }
     var menuEnterFullScreen: String { t("进入全屏", "Enter Full Screen") }
     var menuExitFullScreen: String { t("退出全屏", "Exit Full Screen") }
     var menuDisconnect: String { t("断开远程连接", "Disconnect") }
@@ -381,4 +382,47 @@ struct L10n {
     func bitrateRecommendedPill(_ mbps: Int) -> String {
         isChinese ? "推荐 \(mbps)M" : "Rec \(mbps)M"
     }
+
+    // Global Settings Sheet
+    var topBarGlobalSettings: String { t("全局设置", "Settings") }
+    var globalSettingsTooltip: String { t("打开应用全局设置 (⌘,)", "Open Global Settings (⌘,)") }
+    var globalSettingsTitle: String { t("全局设置", "Global Settings") }
+    var globalSettingsSubtitle: String {
+        t("跨设备生效的应用偏好，更改后立即自动保存",
+          "App-wide preferences shared across all devices, saved automatically")
+    }
+    var globalSectionGeneral: String { t("通用", "GENERAL") }
+    var globalSectionDisplay: String { t("串流显示", "STREAM DISPLAY") }
+    var globalLanguageLabel: String { t("界面语言", "Language") }
+    var globalLanguageAuto: String { t("跟随系统", "Auto") }
+    var globalThemeLabel: String { t("外观主题", "Appearance") }
+    var globalThemeSystem: String { t("跟随系统", "System") }
+    var globalThemeLight: String { t("浅色", "Light") }
+    var globalThemeDark: String { t("深色", "Dark") }
+    var globalClipboardTitle: String { t("双向剪贴板同步", "Bidirectional Clipboard Sync") }
+    var globalClipboardSubtitle: String {
+        t("在 macOS 与 Windows 之间自动同步复制的文本",
+          "Sync copied text between macOS and Windows")
+    }
+    var globalShowHudTitle: String { t("显示左上角性能角标", "Show Performance Pill") }
+    var globalShowHudSubtitle: String {
+        t("悬浮显示帧率、延迟与码率（快捷键 ⌥⌘O）",
+          "Live FPS, latency, and bitrate pill (⌥⌘O)")
+    }
+    var globalAutoFullScreenTitle: String { t("连接后自动全屏", "Auto Full Screen on Connect") }
+    var globalAutoFullScreenSubtitle: String {
+        t("建立串流后自动进入独立全屏空间",
+          "Enter native full screen automatically when connected")
+    }
+    var globalPreserveAspectTitle: String { t("保持画面比例", "Preserve Aspect Ratio") }
+    var globalPreserveAspectSubtitle: String {
+        t("窗口比例不同时居中加黑边，不拉伸变形",
+          "Center video with letterbox bars instead of stretching")
+    }
+    var globalTripleBufferingTitle: String { t("Metal 三缓冲平滑", "Metal Triple Buffering") }
+    var globalTripleBufferingSubtitle: String {
+        t("缓解个别显示器画面微抖，可能略微增加延迟",
+          "Smoother pacing on some displays; may add slight latency")
+    }
+    var globalSettingsDone: String { t("完成", "Done") }
 }

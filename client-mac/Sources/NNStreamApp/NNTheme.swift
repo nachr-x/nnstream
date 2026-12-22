@@ -10,6 +10,22 @@ extension Color {
     }
 }
 
+enum AppTheme: String, CaseIterable, Identifiable {
+    case system = "system"
+    case light = "light"
+    case dark = "dark"
+
+    var id: String { rawValue }
+
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
 /// Semantic design tokens matching the Obsidian Dark & Alabaster Light macOS Pro aesthetic.
 struct NNTheme {
     let colorScheme: ColorScheme

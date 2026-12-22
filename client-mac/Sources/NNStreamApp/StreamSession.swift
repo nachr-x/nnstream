@@ -75,6 +75,7 @@ enum ResolutionPreset: String, CaseIterable, Identifiable {
 
 private enum PrefsKey {
     static let language = "nn.language"
+    static let appearance = "nn.appearance"
     static let showStatsHud = "nn.showStatsHud"
     static let pinStatsOverlay = "nn.pinStatsOverlay"
     static let autoFullScreenOnConnect = "nn.autoFullScreenOnConnect"
@@ -147,6 +148,18 @@ final class StreamSession: ObservableObject {
                 statusMessage = l10n.statusNotConnected
             }
         }
+    }
+
+    // Appearance theme (System / Light / Dark)
+    @Published var appTheme: AppTheme = .system {
+        didSet {
+            savePref(appTheme.rawValue, forKey: PrefsKey.appearance)
+            applyAppearance()
+        }
+    }
+
+    func applyAppearance() {
+        NSApp?.appearance = appTheme.nsAppearance
     }
 
     var l10n: L10n { L10n(isChinese: appLanguage.isChinese) }
@@ -268,6 +281,7 @@ final class StreamSession: ObservableObject {
     let audioPlayer = AudioPlayer()
     let statusBar = StatusBarController()
     let hostEditor = HostEditorController()
+    let globalSettings = GlobalSettingsController()
     let clipboardSync = ClipboardSyncManager()
 
     private var decoder: VideoDecoder?
@@ -624,6 +638,11 @@ final class StreamSession: ObservableObject {
            let lang = AppLanguage(rawValue: rawLang) {
             appLanguage = lang
         }
+        if let rawTheme = defaults.string(forKey: PrefsKey.appearance),
+           let theme = AppTheme(rawValue: rawTheme) {
+            appTheme = theme
+        }
+        applyAppearance()
         statusMessage = l10n.statusNotConnected
 
         if defaults.object(forKey: PrefsKey.showStatsHud) != nil {

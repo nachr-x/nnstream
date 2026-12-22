@@ -198,6 +198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func attach(session: StreamSession, window: NSWindow? = nil) {
         self.session = session
+        session.applyAppearance()
         session.setAppForegroundActive(NSApp.isActive && !NSApp.isHidden)
         session.metalView.onRequestCloseConfirm = { [weak self] in
             self?.requestCloseCurrentWindow()
@@ -1036,6 +1037,14 @@ struct NNStreamApp: App {
             CommandGroup(replacing: .toolbar) {}
             CommandGroup(replacing: .sidebar) {}
             CommandGroup(replacing: .help) {}
+            CommandGroup(replacing: .appSettings) {
+                Button(l10n.menuGlobalSettings) {
+                    session.hostEditor.dismiss()
+                    session.globalSettings.open()
+                }
+                .keyboardShortcut(",", modifiers: [.command])
+                .disabled(menuState.isConnected)
+            }
 
             CommandMenu(l10n.menuStreamControl) {
                 Button(menuState.relativeMouseActive ? l10n.menuExitMouseLock : l10n.menuEnterMouseLock) {
@@ -1249,6 +1258,7 @@ struct ContentView: View {
                 HomeSetupView(
                     session: session,
                     hostEditor: session.hostEditor,
+                    globalSettings: session.globalSettings,
                     gamepadManager: session.gamepadManager,
                     appDelegate: appDelegate
                 )
@@ -1258,6 +1268,7 @@ struct ContentView: View {
         .onChange(of: session.isConnected) { wasConnected, connected in
             if connected {
                 session.hostEditor.dismiss()
+                session.globalSettings.dismiss()
             } else {
                 session.showStatsPopover = false
             }

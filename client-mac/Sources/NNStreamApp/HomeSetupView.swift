@@ -5,6 +5,7 @@ import SwiftUI
 struct HomeSetupView: View {
     @ObservedObject var session: StreamSession
     @ObservedObject var hostEditor: HostEditorController
+    @ObservedObject var globalSettings: GlobalSettingsController
     @ObservedObject var gamepadManager: GamepadManager
     let appDelegate: AppDelegate
 
@@ -38,6 +39,9 @@ struct HomeSetupView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(theme.canvas)
+            .sheet(isPresented: $globalSettings.isPresented) {
+                GlobalSettingsSheet(settings: globalSettings, session: session)
+            }
         }
         .ignoresSafeArea(.container, edges: .top)
         .sheet(isPresented: $hostEditor.isPresented) {
@@ -65,29 +69,18 @@ struct HomeSetupView: View {
                 dynamicStatusPill
             }
 
-            Menu {
-                ForEach(AppLanguage.allCases) { lang in
-                    Button {
-                        session.appLanguage = lang
-                    } label: {
-                        if session.appLanguage == lang {
-                            Label(lang.menuTitle(isChinese: l10n.isChinese), systemImage: "checkmark")
-                        } else {
-                            Text(lang.menuTitle(isChinese: l10n.isChinese))
-                        }
-                    }
-                }
+            Button {
+                appDelegate.clearTextFocus()
+                hostEditor.dismiss()
+                globalSettings.open()
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "globe")
+                    Image(systemName: "gearshape")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(theme.inkSecondary)
-                    Text(session.appLanguage.shortTitle(isChinese: l10n.isChinese))
+                    Text(l10n.topBarGlobalSettings)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(theme.inkPrimary)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(theme.inkMuted)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
@@ -100,11 +93,9 @@ struct HomeSetupView: View {
                     y: 1
                 )
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
+            .buttonStyle(.plain)
             .focusEffectDisabled()
-            .help(l10n.languageTooltip)
+            .help(l10n.globalSettingsTooltip)
         }
         .frame(maxWidth: 760)
         .frame(maxWidth: .infinity)
