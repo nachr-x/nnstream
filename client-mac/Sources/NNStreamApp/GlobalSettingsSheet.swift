@@ -163,9 +163,9 @@ struct GlobalSettingsSheet: View {
                     NNSwitchRow(
                         theme: theme,
                         icon: "square.3.layers.3d",
-                        title: l10n.globalTripleBufferingTitle,
-                        subtitle: l10n.globalTripleBufferingSubtitle,
-                        isOn: $session.tripleBufferingEnabled
+                        title: l10n.globalFramePacingTitle,
+                        subtitle: l10n.globalFramePacingSubtitle,
+                        isOn: $session.framePacingEnabled
                     )
                     .padding(.vertical, 9)
                 }

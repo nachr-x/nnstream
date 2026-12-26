@@ -51,15 +51,14 @@ struct L10n {
 
     // Menu bar commands
     var menuStreamControl: String { t("串流控制", "Stream") }
-    var menuExitMouseLock: String { t("退出鼠标锁定模式", "Release Mouse Lock") }
-    var menuEnterMouseLock: String { t("切换鼠标锁定模式", "Toggle Mouse Lock") }
+    var menuToggleMouseLock: String { t("切换鼠标锁定模式", "Toggle Mouse Lock") }
     var menuShowHud: String { t("显示左上角性能角标", "Show Performance Pill") }
     var menuShowStats: String { t("查看详细串流指标", "Show Stream Statistics") }
     var menuRequestIdr: String { t("强制刷新关键帧 (IDR)", "Request Keyframe (IDR)") }
     var menuClipboardSync: String { t("双向剪贴板同步", "Bidirectional Clipboard Sync") }
     var menuAutoFullScreen: String { t("连接后自动全屏", "Auto Full Screen on Connect") }
     var menuPreserveAspectRatio: String { t("保持画面比例", "Preserve Aspect Ratio") }
-    var menuTripleBuffering: String { t("Metal 三缓冲平滑", "Metal Triple Buffering") }
+    var menuFramePacing: String { t("画面节拍平滑", "Frame Pacing") }
     var menuOpenLog: String { t("打开运行日志", "Open Log File") }
     var menuGlobalSettings: String { t("全局设置…", "Global Settings…") }
     var menuEnterFullScreen: String { t("进入全屏", "Enter Full Screen") }
@@ -418,10 +417,10 @@ struct L10n {
         t("窗口比例不同时居中加黑边，不拉伸变形",
           "Center video with letterbox bars instead of stretching")
     }
-    var globalTripleBufferingTitle: String { t("Metal 三缓冲平滑", "Metal Triple Buffering") }
-    var globalTripleBufferingSubtitle: String {
-        t("缓解个别显示器画面微抖，可能略微增加延迟",
-          "Smoother pacing on some displays; may add slight latency")
+    var globalFramePacingTitle: String { t("画面节拍平滑", "Frame Pacing") }
+    var globalFramePacingSubtitle: String {
+        t("对齐显示器刷新节拍并吸收网络抖动，关闭可换取最低延迟",
+          "Align frames to display VSync and absorb jitter; turn off for lowest latency")
     }
     var globalSettingsDone: String { t("完成", "Done") }
 }

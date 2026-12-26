@@ -121,8 +121,158 @@ private struct RenderUniformsSwift {
     var brightnessScale: Float
 }
 
-/// Zero-copy Metal CAMetalLayer renderer with Latest-Frame-Wins policy (queue depth = 1)
-/// and integrated dual-mode ultra-low-latency mouse + keyboard capture.
+private final class DisplayLinkDriver: NSObject, CAMetalDisplayLinkDelegate {
+    private weak var metalLayer: CAMetalLayer?
+    private let onTick: (CAMetalDisplayLink.Update) -> Void
+    private let stateLock = NSLock()
+    private var thread: Thread?
+    private var cfRunLoop: CFRunLoop?
+    private var displayLink: CAMetalDisplayLink?
+    private var stopped = false
+    private var pendingRange: CAFrameRateRange
+    private var pendingDrawables: Int
+
+    init(metalLayer: CAMetalLayer,
+         preferredRange: CAFrameRateRange,
+         maximumDrawableCount: Int,
+         onTick: @escaping (CAMetalDisplayLink.Update) -> Void) {
+        self.metalLayer = metalLayer
+        self.pendingRange = preferredRange
+        self.pendingDrawables = maximumDrawableCount
+        self.onTick = onTick
+        super.init()
+    }
+
+    func start() {
+        stateLock.lock()
+        guard thread == nil && !stopped else {
+            stateLock.unlock()
+            return
+        }
+        let worker = Thread { [weak self] in
+            self?.runLoopMain()
+        }
+        worker.name = "nn.stream.displaylink"
+        worker.qualityOfService = .userInteractive
+        self.thread = worker
+        stateLock.unlock()
+        worker.start()
+    }
+
+    func updateConfiguration(preferredRange: CAFrameRateRange, maximumDrawableCount: Int) {
+        stateLock.lock()
+        pendingRange = preferredRange
+        pendingDrawables = maximumDrawableCount
+        let rl = cfRunLoop
+        let isStopped = stopped
+        stateLock.unlock()
+
+        guard let rl = rl, !isStopped else { return }
+        CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let range = self.pendingRange
+            let drawables = self.pendingDrawables
+            let link = self.displayLink
+            let alreadyStopped = self.stopped
+            self.stateLock.unlock()
+            guard !alreadyStopped else { return }
+            if let layer = self.metalLayer, layer.maximumDrawableCount != drawables {
+                layer.maximumDrawableCount = drawables
+            }
+            link?.preferredFrameLatency = 1.0
+            link?.preferredFrameRateRange = range
+        }
+        CFRunLoopWakeUp(rl)
+    }
+
+    func stop() {
+        stateLock.lock()
+        guard !stopped else {
+            stateLock.unlock()
+            return
+        }
+        stopped = true
+        let rl = cfRunLoop
+        stateLock.unlock()
+
+        guard let rl = rl else { return }
+        CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let link = self.displayLink
+            self.displayLink = nil
+            self.stateLock.unlock()
+            link?.invalidate()
+            CFRunLoopStop(rl)
+        }
+        CFRunLoopWakeUp(rl)
+    }
+
+    private func runLoopMain() {
+        autoreleasepool {
+            let rl = CFRunLoopGetCurrent()
+            let runLoop = RunLoop.current
+
+            stateLock.lock()
+            if stopped {
+                stateLock.unlock()
+                return
+            }
+            guard let layer = metalLayer else {
+                stopped = true
+                stateLock.unlock()
+                return
+            }
+            let range = pendingRange
+            let drawables = pendingDrawables
+            cfRunLoop = rl
+            stateLock.unlock()
+
+            if layer.maximumDrawableCount != drawables {
+                layer.maximumDrawableCount = drawables
+            }
+            let link = CAMetalDisplayLink(metalLayer: layer)
+            link.delegate = self
+            link.preferredFrameLatency = 1.0
+            link.preferredFrameRateRange = range
+            link.add(to: runLoop, forMode: .common)
+
+            let keepAlivePort = Port()
+            runLoop.add(keepAlivePort, forMode: .default)
+
+            stateLock.lock()
+            if stopped {
+                stateLock.unlock()
+                link.invalidate()
+                runLoop.remove(keepAlivePort, forMode: .default)
+                stateLock.lock()
+                cfRunLoop = nil
+                stateLock.unlock()
+                return
+            }
+            displayLink = link
+            stateLock.unlock()
+
+            CFRunLoopRun()
+
+            stateLock.lock()
+            let remainingLink = displayLink
+            displayLink = nil
+            cfRunLoop = nil
+            stateLock.unlock()
+            remainingLink?.invalidate()
+            runLoop.remove(keepAlivePort, forMode: .default)
+        }
+    }
+
+    func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
+        onTick(update)
+    }
+}
+
+/// Zero-copy Metal CAMetalLayer renderer driven by macOS 14 CAMetalDisplayLink
+/// with bounded FIFO Frame Pacing and integrated dual-mode ultra-low-latency mouse + keyboard capture.
 final class MetalStreamNSView: NSView {
     weak var core: NNStreamClientCore?
     var swapCommandToCtrl = false
@@ -157,6 +307,7 @@ final class MetalStreamNSView: NSView {
         self.sdrWhiteNits = max(40.0, sdrWhiteNits)
         self.brightnessScale = max(0.5, min(2.0, brightnessScale))
         colorLock.unlock()
+        markNeedsRedrawLastFrame()
     }
 
     func setPreserveAspectRatio(_ enabled: Bool) {
@@ -165,20 +316,114 @@ final class MetalStreamNSView: NSView {
         colorLock.lock()
         renderPreserveAspectRatio = enabled
         colorLock.unlock()
-        if changed, let core = core, core.isConnected {
-            // Trigger an immediate frame refresh so static desktops reflect the toggle right away.
-            core.requestIdr()
+        if changed {
+            markNeedsRedrawLastFrame()
         }
     }
 
-    func setTripleBufferingEnabled(_ enabled: Bool) {
-        renderQueue.async { [weak self] in
-            guard let self = self else { return }
-            let target = enabled ? 3 : 2
-            if self.metalLayer.maximumDrawableCount != target {
-                self.metalLayer.maximumDrawableCount = target
-            }
+    func setFramePacingEnabled(_ enabled: Bool) {
+        frameLock.lock()
+        let changed = (framePacingEnabled != enabled)
+        framePacingEnabled = enabled
+        consecutiveDeepTicks = 0
+        frameLock.unlock()
+        if changed || displayLinkDriver != nil {
+            refreshDisplayLinkConfiguration()
         }
+    }
+
+    func startStreaming(targetFps: Int) {
+        isStreamingActive = true
+        streamTargetFps = max(30, targetFps)
+        frameLock.lock()
+        frameQueue.removeAll(keepingCapacity: true)
+        lastPresentedFrame = nil
+        needsRedrawLastFrame = false
+        consecutiveDeepTicks = 0
+        resetRenderStatsLocked(windowStart: 0)
+        frameLock.unlock()
+        if window != nil {
+            ensureDisplayLinkRunning()
+        }
+    }
+
+    func updateStreamTargetFps(_ targetFps: Int) {
+        let clamped = max(30, targetFps)
+        guard streamTargetFps != clamped else { return }
+        streamTargetFps = clamped
+        refreshDisplayLinkConfiguration()
+    }
+
+    func stopStreaming() {
+        isStreamingActive = false
+        stopDisplayLink()
+        frameLock.lock()
+        frameQueue.removeAll(keepingCapacity: false)
+        lastPresentedFrame = nil
+        needsRedrawLastFrame = false
+        consecutiveDeepTicks = 0
+        resetRenderStatsLocked(windowStart: 0)
+        frameLock.unlock()
+    }
+
+    private func markNeedsRedrawLastFrame() {
+        frameLock.lock()
+        needsRedrawLastFrame = true
+        frameLock.unlock()
+    }
+
+    private func computeFrameRateRange() -> CAFrameRateRange {
+        let screenMax = Float(max(60, window?.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? 120))
+        let target = Float(max(30, streamTargetFps))
+        let clamped = min(target, screenMax)
+        return CAFrameRateRange(minimum: clamped, maximum: max(clamped, screenMax), preferred: clamped)
+    }
+
+    private func currentMaximumDrawableCount() -> Int {
+        frameLock.lock()
+        let pacing = framePacingEnabled
+        frameLock.unlock()
+        return pacing ? 3 : 2
+    }
+
+    private func ensureDisplayLinkRunning() {
+        let range = computeFrameRateRange()
+        let drawables = currentMaximumDrawableCount()
+        if let existing = displayLinkDriver {
+            existing.updateConfiguration(preferredRange: range, maximumDrawableCount: drawables)
+            return
+        }
+        let driver = DisplayLinkDriver(
+            metalLayer: metalLayer,
+            preferredRange: range,
+            maximumDrawableCount: drawables
+        ) { [weak self] update in
+            self?.handleDisplayLinkUpdate(update)
+        }
+        displayLinkDriver = driver
+        driver.start()
+    }
+
+    private func refreshDisplayLinkConfiguration() {
+        guard let driver = displayLinkDriver else { return }
+        driver.updateConfiguration(
+            preferredRange: computeFrameRateRange(),
+            maximumDrawableCount: currentMaximumDrawableCount()
+        )
+    }
+
+    private func stopDisplayLink() {
+        displayLinkDriver?.stop()
+        displayLinkDriver = nil
+    }
+
+    private struct QueuedFrame {
+        let pixelBuffer: CVPixelBuffer
+        let isHdr10: Bool
+        let captureTsUs: UInt64
+        let enqueuedTime: CFTimeInterval
+        let hostEncodeMs: Double
+        let decodeMs: Double
     }
 
     private let metalLayer = CAMetalLayer()
@@ -187,11 +432,30 @@ final class MetalStreamNSView: NSView {
     private let pipelineState: MTLRenderPipelineState
     private var textureCache: CVMetalTextureCache?
 
-    private let renderQueue = DispatchQueue(label: "nn.stream.metal.render", qos: .userInteractive)
     private let frameLock = NSLock()
-    private var pendingPixelBuffer: CVPixelBuffer?
-    private var pendingHdr10: Bool = false
-    private var renderScheduled = false
+    private var frameQueue: [QueuedFrame] = []
+    private var lastPresentedFrame: QueuedFrame?
+    private var needsRedrawLastFrame = false
+    private var framePacingEnabled = true
+    private var consecutiveDeepTicks = 0
+    private var isStreamingActive = false
+    private var streamTargetFps = 120
+    private var displayLinkDriver: DisplayLinkDriver?
+
+    // Presentation cadence telemetry (guarded by frameLock for enqueued/dropped counters).
+    private var statsWindowStart: CFTimeInterval = 0
+    private var statsEnqueued: Int = 0
+    private var statsPresented: Int = 0
+    private var statsDropped: Int = 0
+    private var statsRepeatedVSyncs: Int = 0
+    private var lastDisplayTargetTs: CFTimeInterval = 0
+    private var lastPresentTargetTs: CFTimeInterval = 0
+    private var smoothedDisplayPeriod: CFTimeInterval = 0
+    private var presentGapsMs: [Double] = []
+    private var statsMaxCapGapMs: Double = 0
+    private var statsMaxHostEncMs: Double = 0
+    private var statsMaxDecMs: Double = 0
+    private var lastStallLogTs: CFTimeInterval = 0
 
     private var relativeMouseMode = false
     private var localCursorHidden = false
@@ -246,7 +510,7 @@ final class MetalStreamNSView: NSView {
         metalLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
         metalLayer.framebufferOnly = true
         metalLayer.isOpaque = true
-        metalLayer.maximumDrawableCount = 2
+        metalLayer.maximumDrawableCount = 3
         metalLayer.displaySyncEnabled = true
         layer = metalLayer
 
@@ -258,6 +522,7 @@ final class MetalStreamNSView: NSView {
     }
 
     deinit {
+        stopStreaming()
         removeFocusObservers()
         removeLocalKeyMonitor()
     }
@@ -284,7 +549,12 @@ final class MetalStreamNSView: NSView {
             win.makeFirstResponder(self)
             installFocusObservers()
             installLocalKeyMonitor()
+            if isStreamingActive {
+                ensureDisplayLinkRunning()
+            }
             onWindowAttached?(win)
+        } else {
+            stopDisplayLink()
         }
     }
 
@@ -428,6 +698,11 @@ final class MetalStreamNSView: NSView {
             }
         }
         focusObservers.append(appActive)
+
+        let screenChanged = nc.addObserver(forName: NSWindow.didChangeScreenNotification, object: win, queue: .main) { [weak self] _ in
+            self?.refreshDisplayLinkConfiguration()
+        }
+        focusObservers.append(screenChanged)
     }
 
     override func layout() {
@@ -461,6 +736,7 @@ final class MetalStreamNSView: NSView {
         }
         if metalLayer.drawableSize != targetSize {
             metalLayer.drawableSize = targetSize
+            markNeedsRedrawLastFrame()
         }
         refreshScaledCursorIfNeeded()
     }
@@ -479,133 +755,310 @@ final class MetalStreamNSView: NSView {
         addTrackingArea(area)
     }
 
-    // MARK: - Zero-Copy Latest-Frame-Wins Presentation
+    // MARK: - Zero-Copy CAMetalDisplayLink & Bounded FIFO Frame Pacing
 
-    func enqueueFrame(_ pixelBuffer: CVPixelBuffer, isHdr10: Bool) {
+    func enqueueFrame(_ pixelBuffer: CVPixelBuffer,
+                      isHdr10: Bool,
+                      captureTsUs: UInt64 = 0,
+                      hostEncodeMs: Double = 0,
+                      decodeMs: Double = 0) {
+        let now = CACurrentMediaTime()
+        let frame = QueuedFrame(
+            pixelBuffer: pixelBuffer,
+            isHdr10: isHdr10,
+            captureTsUs: captureTsUs,
+            enqueuedTime: now,
+            hostEncodeMs: hostEncodeMs,
+            decodeMs: decodeMs
+        )
         frameLock.lock()
-        pendingPixelBuffer = pixelBuffer
-        pendingHdr10 = isHdr10
-        let shouldSchedule = !renderScheduled
-        renderScheduled = true
-        frameLock.unlock()
-
-        if shouldSchedule {
-            renderQueue.async { [weak self] in
-                self?.renderLatestFrame()
+        statsEnqueued += 1
+        if framePacingEnabled {
+            while frameQueue.count >= 2 {
+                frameQueue.removeFirst()
+                statsDropped += 1
             }
+            frameQueue.append(frame)
+        } else {
+            if !frameQueue.isEmpty {
+                statsDropped += frameQueue.count
+                frameQueue.removeAll(keepingCapacity: true)
+            }
+            frameQueue.append(frame)
         }
+        frameLock.unlock()
     }
 
-    private func renderLatestFrame() {
-        while true {
-            frameLock.lock()
-            if pendingPixelBuffer == nil {
-                renderScheduled = false
-                frameLock.unlock()
-                return
+    private func resetRenderStatsLocked(windowStart: CFTimeInterval) {
+        statsWindowStart = windowStart
+        statsEnqueued = 0
+        statsPresented = 0
+        statsDropped = 0
+        statsRepeatedVSyncs = 0
+        lastDisplayTargetTs = 0
+        lastPresentTargetTs = 0
+        smoothedDisplayPeriod = 0
+        presentGapsMs.removeAll(keepingCapacity: true)
+        statsMaxCapGapMs = 0
+        statsMaxHostEncMs = 0
+        statsMaxDecMs = 0
+        lastStallLogTs = 0
+    }
+
+    private func handleDisplayLinkUpdate(_ update: CAMetalDisplayLink.Update) {
+        let targetTs = update.targetPresentationTimestamp
+        var selectedFrame: QueuedFrame?
+        var isRedraw = false
+        var statsLogMessage: String?
+        var stallLogMessage: String?
+
+        frameLock.lock()
+        if lastDisplayTargetTs > 0 {
+            let period = targetTs - lastDisplayTargetTs
+            if period >= 0.002 && period <= 0.05 {
+                if smoothedDisplayPeriod <= 0 {
+                    smoothedDisplayPeriod = period
+                } else {
+                    smoothedDisplayPeriod = smoothedDisplayPeriod * 0.9 + period * 0.1
+                }
             }
-            frameLock.unlock()
+        }
+        lastDisplayTargetTs = targetTs
 
-            let shouldContinue: Bool = autoreleasepool {
-                guard let cache = textureCache,
-                      let drawable = metalLayer.nextDrawable() else {
-                    frameLock.lock()
-                    pendingPixelBuffer = nil
-                    renderScheduled = false
-                    frameLock.unlock()
-                    return false
-                }
+        if statsWindowStart <= 0 {
+            statsWindowStart = targetTs
+        }
 
-                // Claim the freshest decoded frame AFTER nextDrawable() returns so any frames
-                // arriving while waiting for VSync supersede stale ones without extra queuing.
-                frameLock.lock()
-                let pixelBuffer = pendingPixelBuffer
-                let hdr10 = pendingHdr10
-                pendingPixelBuffer = nil
-                frameLock.unlock()
-
-                guard let pb = pixelBuffer else {
-                    return true
-                }
-
-                let yW = CVPixelBufferGetWidthOfPlane(pb, 0)
-                let yH = CVPixelBufferGetHeightOfPlane(pb, 0)
-                let uvW = CVPixelBufferGetWidthOfPlane(pb, 1)
-                let uvH = CVPixelBufferGetHeightOfPlane(pb, 1)
-                if yW != lastRenderedVideoWidth || yH != lastRenderedVideoHeight {
-                    lastRenderedVideoWidth = yW
-                    lastRenderedVideoHeight = yH
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self = self else { return }
-                        self.videoWidth = yW
-                        self.videoHeight = yH
-                        self.updateDrawableSize()
+        if !frameQueue.isEmpty {
+            if framePacingEnabled {
+                if frameQueue.count >= 2 {
+                    consecutiveDeepTicks += 1
+                    if consecutiveDeepTicks >= 6 {
+                        frameQueue.removeFirst()
+                        statsDropped += 1
+                        consecutiveDeepTicks = 0
                     }
+                } else {
+                    consecutiveDeepTicks = 0
+                }
+                selectedFrame = frameQueue.removeFirst()
+            } else {
+                consecutiveDeepTicks = 0
+                if frameQueue.count > 1 {
+                    statsDropped += frameQueue.count - 1
+                }
+                selectedFrame = frameQueue.removeLast()
+                frameQueue.removeAll(keepingCapacity: true)
+            }
+            let prevFrame = lastPresentedFrame
+            needsRedrawLastFrame = false
+            lastPresentedFrame = selectedFrame
+            statsPresented += 1
+
+            if let frame = selectedFrame {
+                if frame.hostEncodeMs > statsMaxHostEncMs {
+                    statsMaxHostEncMs = frame.hostEncodeMs
+                }
+                if frame.decodeMs > statsMaxDecMs {
+                    statsMaxDecMs = frame.decodeMs
+                }
+                let capGapMs: Double
+                if let prev = prevFrame, frame.captureTsUs > prev.captureTsUs {
+                    capGapMs = Double(frame.captureTsUs - prev.captureTsUs) / 1000.0
+                } else {
+                    capGapMs = 0.0
+                }
+                if capGapMs > 0 && capGapMs < 250.0 && capGapMs > statsMaxCapGapMs {
+                    statsMaxCapGapMs = capGapMs
+                }
+                let enqGapMs: Double
+                if let prev = prevFrame {
+                    enqGapMs = (frame.enqueuedTime - prev.enqueuedTime) * 1000.0
+                } else {
+                    enqGapMs = 0.0
                 }
 
-                let yFmt: MTLPixelFormat = hdr10 ? .r16Unorm : .r8Unorm
-                let uvFmt: MTLPixelFormat = hdr10 ? .rg16Unorm : .rg8Unorm
-
-                var yTexRef: CVMetalTexture?
-                var uvTexRef: CVMetalTexture?
-                guard CVMetalTextureCacheCreateTextureFromImage(
-                        kCFAllocatorDefault, cache, pb, nil, yFmt, yW, yH, 0, &yTexRef) == kCVReturnSuccess,
-                      CVMetalTextureCacheCreateTextureFromImage(
-                        kCFAllocatorDefault, cache, pb, nil, uvFmt, uvW, uvH, 1, &uvTexRef) == kCVReturnSuccess,
-                      let yTex = yTexRef.flatMap({ CVMetalTextureGetTexture($0) }),
-                      let uvTex = uvTexRef.flatMap({ CVMetalTextureGetTexture($0) }),
-                      let cmdBuf = commandQueue.makeCommandBuffer() else {
-                    return true
-                }
-
-                let rpd = MTLRenderPassDescriptor()
-                rpd.colorAttachments[0].texture = drawable.texture
-                rpd.colorAttachments[0].loadAction = .clear
-                rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0)
-                rpd.colorAttachments[0].storeAction = .store
-
-                if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) {
-                    colorLock.lock()
-                    var uniforms = RenderUniformsSwift(
-                        isHdr10: hdr10 ? 1 : 0,
-                        sdrWhiteNits: sdrWhiteNits,
-                        brightnessScale: brightnessScale
-                    )
-                    let keepAspect = renderPreserveAspectRatio
-                    colorLock.unlock()
-
-                    var scaleX: Float = 1.0
-                    var scaleY: Float = 1.0
-                    let texW = drawable.texture.width
-                    let texH = drawable.texture.height
-                    if keepAspect && yW > 0 && yH > 0 && texW > 0 && texH > 0 {
-                        let videoAspect = Float(yW) / Float(yH)
-                        let drawableAspect = Float(texW) / Float(texH)
-                        if drawableAspect > videoAspect + 1e-4 {
-                            scaleX = videoAspect / drawableAspect
-                        } else if videoAspect > drawableAspect + 1e-4 {
-                            scaleY = drawableAspect / videoAspect
+                if lastPresentTargetTs > 0 {
+                    let gapSec = targetTs - lastPresentTargetTs
+                    let gapMs = gapSec * 1000.0
+                    if gapMs > 0 && gapMs < 250.0 {
+                        presentGapsMs.append(gapMs)
+                        if smoothedDisplayPeriod > 0 &&
+                            gapSec > smoothedDisplayPeriod * 1.45 &&
+                            gapSec < smoothedDisplayPeriod * 4.5 {
+                            statsRepeatedVSyncs += 1
                         }
                     }
-                    var vertexUniforms = VertexUniformsSwift(scaleX: scaleX, scaleY: scaleY)
-
-                    enc.setRenderPipelineState(pipelineState)
-                    enc.setVertexBytes(&vertexUniforms, length: MemoryLayout<VertexUniformsSwift>.size, index: 0)
-                    enc.setFragmentTexture(yTex, index: 0)
-                    enc.setFragmentTexture(uvTex, index: 1)
-                    enc.setFragmentBytes(&uniforms, length: MemoryLayout<RenderUniformsSwift>.size, index: 0)
-                    enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-                    enc.endEncoding()
+                    if gapMs >= 50.0 && gapMs < 1000.0 && targetTs - lastStallLogTs >= 0.5 {
+                        lastStallLogTs = targetTs
+                        let prevEnc = prevFrame?.hostEncodeMs ?? 0.0
+                        stallLogMessage = String(
+                            format: "[Stall] presGap=%.1fms capGap=%.1fms enqGap=%.1fms hostEnc=%.1fms prevHostEnc=%.1fms dec=%.1fms qAfter=%d",
+                            gapMs,
+                            capGapMs,
+                            enqGapMs,
+                            frame.hostEncodeMs,
+                            prevEnc,
+                            frame.decodeMs,
+                            frameQueue.count
+                        )
+                    }
                 }
+            }
+            lastPresentTargetTs = targetTs
+        } else if needsRedrawLastFrame, let cached = lastPresentedFrame {
+            consecutiveDeepTicks = 0
+            needsRedrawLastFrame = false
+            selectedFrame = cached
+            isRedraw = true
+        } else {
+            consecutiveDeepTicks = 0
+        }
 
-                cmdBuf.present(drawable)
-                cmdBuf.commit()
-                return true
+        if targetTs - statsWindowStart >= 10.0 {
+            let enq = statsEnqueued
+            let pres = statsPresented
+            let drop = statsDropped
+            let dup = statsRepeatedVSyncs
+            let pacing = framePacingEnabled
+            let period = smoothedDisplayPeriod
+            let gaps = presentGapsMs
+            let maxCap = statsMaxCapGapMs
+            let maxEnc = statsMaxHostEncMs
+            let maxDec = statsMaxDecMs
+
+            statsWindowStart = targetTs
+            statsEnqueued = 0
+            statsPresented = 0
+            statsDropped = 0
+            statsRepeatedVSyncs = 0
+            presentGapsMs.removeAll(keepingCapacity: true)
+            statsMaxCapGapMs = 0
+            statsMaxHostEncMs = 0
+            statsMaxDecMs = 0
+
+            if enq >= 10 {
+                let sorted = gaps.sorted()
+                let p95: Double
+                let p99: Double
+                let maxMs: Double
+                if !sorted.isEmpty {
+                    let idx95 = min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.95))
+                    let idx99 = min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.99))
+                    p95 = sorted[idx95]
+                    p99 = sorted[idx99]
+                    maxMs = sorted[sorted.count - 1]
+                } else {
+                    p95 = 0
+                    p99 = 0
+                    maxMs = 0
+                }
+                let isAnomalous = (maxMs >= 50.0 || p99 > 20.0 || (pres > 0 && drop > 25))
+                if isAnomalous {
+                    let displayHz = period > 0 ? Int((1.0 / period).rounded()) : 0
+                    let p95Str = String(format: "%.1f", p95)
+                    let p99Str = String(format: "%.1f", p99)
+                    let maxStr = String(format: "%.1f", maxMs)
+                    let maxCapStr = String(format: "%.1f", maxCap)
+                    let maxEncStr = String(format: "%.1f", maxEnc)
+                    let maxDecStr = String(format: "%.1f", maxDec)
+                    statsLogMessage = "[RenderStats] mode=\(pacing ? "pacing" : "low_latency") enq=\(enq) pres=\(pres) drop=\(drop) dup=\(dup) p95=\(p95Str)ms p99=\(p99Str)ms max=\(maxStr)ms maxCap=\(maxCapStr)ms maxEnc=\(maxEncStr)ms maxDec=\(maxDecStr)ms displayHz=\(displayHz)"
+                }
+            }
+        }
+        frameLock.unlock()
+
+        if let stall = stallLogMessage {
+            ClientLogger.shared.warn(stall)
+        }
+        if let msg = statsLogMessage {
+            ClientLogger.shared.info(msg)
+        }
+
+        guard let frame = selectedFrame else {
+            return
+        }
+        _ = isRedraw
+
+        autoreleasepool {
+            guard let cache = textureCache else { return }
+
+            let pb = frame.pixelBuffer
+            let hdr10 = frame.isHdr10
+
+            let yW = CVPixelBufferGetWidthOfPlane(pb, 0)
+            let yH = CVPixelBufferGetHeightOfPlane(pb, 0)
+            let uvW = CVPixelBufferGetWidthOfPlane(pb, 1)
+            let uvH = CVPixelBufferGetHeightOfPlane(pb, 1)
+            if yW != lastRenderedVideoWidth || yH != lastRenderedVideoHeight {
+                lastRenderedVideoWidth = yW
+                lastRenderedVideoHeight = yH
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.videoWidth = yW
+                    self.videoHeight = yH
+                    self.updateDrawableSize()
+                }
             }
 
-            if !shouldContinue {
+            let yFmt: MTLPixelFormat = hdr10 ? .r16Unorm : .r8Unorm
+            let uvFmt: MTLPixelFormat = hdr10 ? .rg16Unorm : .rg8Unorm
+
+            var yTexRef: CVMetalTexture?
+            var uvTexRef: CVMetalTexture?
+            guard CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault, cache, pb, nil, yFmt, yW, yH, 0, &yTexRef) == kCVReturnSuccess,
+                  CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault, cache, pb, nil, uvFmt, uvW, uvH, 1, &uvTexRef) == kCVReturnSuccess,
+                  let yTex = yTexRef.flatMap({ CVMetalTextureGetTexture($0) }),
+                  let uvTex = uvTexRef.flatMap({ CVMetalTextureGetTexture($0) }),
+                  let cmdBuf = commandQueue.makeCommandBuffer() else {
                 return
             }
+
+            let drawable = update.drawable
+            let rpd = MTLRenderPassDescriptor()
+            rpd.colorAttachments[0].texture = drawable.texture
+            rpd.colorAttachments[0].loadAction = .clear
+            rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0)
+            rpd.colorAttachments[0].storeAction = .store
+
+            if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) {
+                colorLock.lock()
+                var uniforms = RenderUniformsSwift(
+                    isHdr10: hdr10 ? 1 : 0,
+                    sdrWhiteNits: sdrWhiteNits,
+                    brightnessScale: brightnessScale
+                )
+                let keepAspect = renderPreserveAspectRatio
+                colorLock.unlock()
+
+                var scaleX: Float = 1.0
+                var scaleY: Float = 1.0
+                let texW = drawable.texture.width
+                let texH = drawable.texture.height
+                if keepAspect && yW > 0 && yH > 0 && texW > 0 && texH > 0 {
+                    let videoAspect = Float(yW) / Float(yH)
+                    let drawableAspect = Float(texW) / Float(texH)
+                    if drawableAspect > videoAspect + 1e-4 {
+                        scaleX = videoAspect / drawableAspect
+                    } else if videoAspect > drawableAspect + 1e-4 {
+                        scaleY = drawableAspect / videoAspect
+                    }
+                }
+                var vertexUniforms = VertexUniformsSwift(scaleX: scaleX, scaleY: scaleY)
+
+                enc.setRenderPipelineState(pipelineState)
+                enc.setVertexBytes(&vertexUniforms, length: MemoryLayout<VertexUniformsSwift>.size, index: 0)
+                enc.setFragmentTexture(yTex, index: 0)
+                enc.setFragmentTexture(uvTex, index: 1)
+                enc.setFragmentBytes(&uniforms, length: MemoryLayout<RenderUniformsSwift>.size, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                enc.endEncoding()
+            }
+
+            cmdBuf.present(drawable)
+            cmdBuf.commit()
         }
     }
 

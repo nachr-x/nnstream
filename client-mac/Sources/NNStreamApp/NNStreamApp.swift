@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var didRestoreInitialHomeWindowOrigin = false
     private var homeTransitionGeneration: UInt64 = 0
     private var didApplyStreamWindowFrameForCurrentSession = false
+    private var lastLoggedMenuSignature: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Prevent AppKit from auto-injecting Dictation / Emoji items into the trimmed Edit menu.
@@ -181,9 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         let subTitle = item.submenu?.title ?? ""
                         return subTitle.isEmpty ? item.title : subTitle
                     }
-                    ClientLogger.shared.info(
-                        "Hidden top-level menus: hidden=[\(hiddenNames.joined(separator: ", "))], visible=[\(visibleNames.joined(separator: ", "))]"
-                    )
+                    self.logHiddenMenusIfChanged(hiddenNames: hiddenNames, visibleNames: visibleNames)
                 }
             }
         }
@@ -455,12 +454,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let subTitle = item.submenu?.title ?? ""
                 return subTitle.isEmpty ? item.title : subTitle
             }
-            ClientLogger.shared.info(
-                "Hidden top-level menus: hidden=[\(hiddenNames.joined(separator: ", "))], visible=[\(visibleNames.joined(separator: ", "))]"
-            )
+            logHiddenMenusIfChanged(hiddenNames: hiddenNames, visibleNames: visibleNames)
         }
 
         recursivelyHookCloseMenu(in: mainMenu)
+    }
+
+    private func logHiddenMenusIfChanged(hiddenNames: [String], visibleNames: [String]) {
+        let message = "Hidden top-level menus: hidden=[\(hiddenNames.joined(separator: ", "))], visible=[\(visibleNames.joined(separator: ", "))]"
+        guard lastLoggedMenuSignature != message else { return }
+        lastLoggedMenuSignature = message
+        ClientLogger.shared.info(message)
     }
 
     private func matchesMenuTitle(_ item: NSMenuItem?, submenu: NSMenu, titles: Set<String>) -> Bool {
@@ -1258,7 +1262,6 @@ final class MenuCommandState: ObservableObject {
     @Published private(set) var appLanguage: AppLanguage
     @Published private(set) var isConnected: Bool
     @Published private(set) var isFullScreen: Bool
-    @Published private(set) var relativeMouseActive: Bool
     @Published private(set) var showStatsHud: Bool
     @Published private(set) var clipboardSyncEnabled: Bool
     @Published private(set) var hostSupportsClipboardText: Bool
@@ -1266,7 +1269,7 @@ final class MenuCommandState: ObservableObject {
     @Published private(set) var hostHasVirtualAudio: Bool
     @Published private(set) var autoFullScreenOnConnect: Bool
     @Published private(set) var preserveAspectRatio: Bool
-    @Published private(set) var tripleBufferingEnabled: Bool
+    @Published private(set) var framePacingEnabled: Bool
 
     let session: StreamSession
     private var cancellables: Set<AnyCancellable> = []
@@ -1280,7 +1283,6 @@ final class MenuCommandState: ObservableObject {
         self.appLanguage = session.appLanguage
         self.isConnected = session.isConnected
         self.isFullScreen = session.isFullScreen
-        self.relativeMouseActive = session.relativeMouseActive
         self.showStatsHud = session.showStatsHud
         self.clipboardSyncEnabled = session.clipboardSyncEnabled
         self.hostSupportsClipboardText = session.hostSupportsClipboardText
@@ -1288,7 +1290,7 @@ final class MenuCommandState: ObservableObject {
         self.hostHasVirtualAudio = session.hostHasVirtualAudio
         self.autoFullScreenOnConnect = session.autoFullScreenOnConnect
         self.preserveAspectRatio = session.preserveAspectRatio
-        self.tripleBufferingEnabled = session.tripleBufferingEnabled
+        self.framePacingEnabled = session.framePacingEnabled
 
         session.$appLanguage.removeDuplicates().dropFirst()
             .sink { [weak self] in self?.appLanguage = $0 }.store(in: &cancellables)
@@ -1296,8 +1298,6 @@ final class MenuCommandState: ObservableObject {
             .sink { [weak self] in self?.isConnected = $0 }.store(in: &cancellables)
         session.$isFullScreen.removeDuplicates().dropFirst()
             .sink { [weak self] in self?.isFullScreen = $0 }.store(in: &cancellables)
-        session.$relativeMouseActive.removeDuplicates().dropFirst()
-            .sink { [weak self] in self?.relativeMouseActive = $0 }.store(in: &cancellables)
         session.$showStatsHud.removeDuplicates().dropFirst()
             .sink { [weak self] in self?.showStatsHud = $0 }.store(in: &cancellables)
         session.$clipboardSyncEnabled.removeDuplicates().dropFirst()
@@ -1312,8 +1312,8 @@ final class MenuCommandState: ObservableObject {
             .sink { [weak self] in self?.autoFullScreenOnConnect = $0 }.store(in: &cancellables)
         session.$preserveAspectRatio.removeDuplicates().dropFirst()
             .sink { [weak self] in self?.preserveAspectRatio = $0 }.store(in: &cancellables)
-        session.$tripleBufferingEnabled.removeDuplicates().dropFirst()
-            .sink { [weak self] in self?.tripleBufferingEnabled = $0 }.store(in: &cancellables)
+        session.$framePacingEnabled.removeDuplicates().dropFirst()
+            .sink { [weak self] in self?.framePacingEnabled = $0 }.store(in: &cancellables)
     }
 
     var l10n: L10n { L10n(isChinese: appLanguage.isChinese) }
@@ -1361,7 +1361,7 @@ struct NNStreamApp: App {
             }
 
             CommandMenu(l10n.menuStreamControl) {
-                Button(menuState.relativeMouseActive ? l10n.menuExitMouseLock : l10n.menuEnterMouseLock) {
+                Button(l10n.menuToggleMouseLock) {
                     session.metalView.setRelativeMouseMode(!session.relativeMouseActive)
                 }
                 .keyboardShortcut("g", modifiers: [.command, .option])
@@ -1444,12 +1444,12 @@ struct NNStreamApp: App {
                 )
 
                 Toggle(
-                    l10n.menuTripleBuffering,
+                    l10n.menuFramePacing,
                     isOn: Binding(
-                        get: { menuState.tripleBufferingEnabled },
+                        get: { menuState.framePacingEnabled },
                         set: { enabled in
-                            session.tripleBufferingEnabled = enabled
-                            ClientLogger.shared.info("Metal triple buffering set to \(enabled ? "ON (3 drawables)" : "OFF (2 drawables)")")
+                            session.framePacingEnabled = enabled
+                            ClientLogger.shared.info("Frame pacing set to \(enabled ? "ON (CAMetalDisplayLink FIFO)" : "OFF (ultra-low latency)")")
                         }
                     )
                 )

@@ -80,7 +80,7 @@ private enum PrefsKey {
     static let pinStatsOverlay = "nn.pinStatsOverlay"
     static let autoFullScreenOnConnect = "nn.autoFullScreenOnConnect"
     static let preserveAspectRatio = "nn.preserveAspectRatio"
-    static let tripleBufferingEnabled = "nn.tripleBufferingEnabled"
+    static let framePacingEnabled = "nn.framePacingEnabled"
     static let clipboardSyncEnabled = "nn.clipboardSyncEnabled"
     static let devices = "nn.devices"
     static let selectedDeviceId = "nn.selectedDeviceId"
@@ -247,10 +247,10 @@ final class StreamSession: ObservableObject {
             metalView.setPreserveAspectRatio(preserveAspectRatio)
         }
     }
-    @Published var tripleBufferingEnabled: Bool = false {
+    @Published var framePacingEnabled: Bool = true {
         didSet {
-            savePref(tripleBufferingEnabled, forKey: PrefsKey.tripleBufferingEnabled)
-            metalView.setTripleBufferingEnabled(tripleBufferingEnabled)
+            savePref(framePacingEnabled, forKey: PrefsKey.framePacingEnabled)
+            metalView.setFramePacingEnabled(framePacingEnabled)
         }
     }
     @Published private(set) var matchedDisplayWidth: UInt16 = 3840
@@ -497,7 +497,7 @@ final class StreamSession: ObservableObject {
         loadPreferences()
         metalView.core = core
         metalView.autoRelativeMouseEnabled = autoRelativeMouseEnabled
-        metalView.setTripleBufferingEnabled(tripleBufferingEnabled)
+        metalView.setFramePacingEnabled(framePacingEnabled)
         metalView.setPreserveAspectRatio(preserveAspectRatio)
         metalView.onRelativeModeChanged = { [weak self] active in
             Task { @MainActor in
@@ -662,8 +662,8 @@ final class StreamSession: ObservableObject {
         if defaults.object(forKey: PrefsKey.preserveAspectRatio) != nil {
             preserveAspectRatio = defaults.bool(forKey: PrefsKey.preserveAspectRatio)
         }
-        if defaults.object(forKey: PrefsKey.tripleBufferingEnabled) != nil {
-            tripleBufferingEnabled = defaults.bool(forKey: PrefsKey.tripleBufferingEnabled)
+        if defaults.object(forKey: PrefsKey.framePacingEnabled) != nil {
+            framePacingEnabled = defaults.bool(forKey: PrefsKey.framePacingEnabled)
         }
         if defaults.object(forKey: PrefsKey.clipboardSyncEnabled) != nil {
             clipboardSyncEnabled = defaults.bool(forKey: PrefsKey.clipboardSyncEnabled)
@@ -1189,7 +1189,7 @@ final class StreamSession: ObservableObject {
         hostAddress = targetHost
         metalView.swapCommandToCtrl = swapCommandToCtrl
         metalView.autoRelativeMouseEnabled = autoRelativeMouseEnabled
-        metalView.setTripleBufferingEnabled(tripleBufferingEnabled)
+        metalView.setFramePacingEnabled(framePacingEnabled)
         metalView.setPreserveAspectRatio(preserveAspectRatio)
         if resolutionPreset == .matchDisplay {
             refreshMatchedDisplayDimensions()
@@ -1205,15 +1205,22 @@ final class StreamSession: ObservableObject {
         let reqFps = targetFps
         let reqBitrate = Int(bitrateMbps)
         let configC = buildConfigC()
+        metalView.startStreaming(targetFps: reqFps)
         ClientLogger.shared.info(
-            "Connecting to \(targetHost):48990 (mode=\(reqW)x\(reqH)@\(reqFps)Hz bitrate=\(reqBitrate)Mbps fec=\(fecPercent)% hdr=\(hdrEnabled) vdd=\(useVirtualDisplay)/keep=\(keepVirtualDisplayOnDisconnect) tripleBuf=\(tripleBufferingEnabled) aspect=\(preserveAspectRatio))"
+            "Connecting to \(targetHost):48990 (mode=\(reqW)x\(reqH)@\(reqFps)Hz bitrate=\(reqBitrate)Mbps fec=\(fecPercent)% hdr=\(hdrEnabled) vdd=\(useVirtualDisplay)/keep=\(keepVirtualDisplayOnDisconnect) framePacing=\(framePacingEnabled) aspect=\(preserveAspectRatio))"
         )
 
         let view = metalView
         let clientCore = core
         decoder = VideoDecoder(
-            onFrame: { pixelBuffer, isHdr10, decodeMs, frameBytes, hostEncodeMs in
-                view.enqueueFrame(pixelBuffer, isHdr10: isHdr10)
+            onFrame: { pixelBuffer, isHdr10, decodeMs, frameBytes, hostEncodeMs, captureTsUs in
+                view.enqueueFrame(
+                    pixelBuffer,
+                    isHdr10: isHdr10,
+                    captureTsUs: captureTsUs,
+                    hostEncodeMs: hostEncodeMs,
+                    decodeMs: decodeMs
+                )
                 clientCore.recordDecodedFrameBytes(UInt(frameBytes), decodeMs: decodeMs, hostEncodeMs: hostEncodeMs)
             },
             onRequestIdr: {
@@ -1222,8 +1229,8 @@ final class StreamSession: ObservableObject {
             }
         )
 
-        core.onVideoFrame = { [weak self] _, data, _, hostEncodeMs, isIdr, isHdr10 in
-            self?.decoder?.decodeAnnexB(data, isIdr: isIdr, isHdr10: isHdr10, hostEncodeMs: hostEncodeMs)
+        core.onVideoFrame = { [weak self] _, data, captureTsUs, hostEncodeMs, isIdr, isHdr10 in
+            self?.decoder?.decodeAnnexB(data, isIdr: isIdr, isHdr10: isHdr10, hostEncodeMs: hostEncodeMs, captureTsUs: captureTsUs)
         }
 
         core.onAudioFrame = { [weak self] seq, timestampUs, pcmData, _, _, format, isRecovered in
@@ -1412,6 +1419,7 @@ final class StreamSession: ObservableObject {
         clipboardSync.setEnabled(clipboardSyncEnabled && hostSupportsClipboardText)
         if isConnected {
             activeSessionKeepVddOnDisconnect = useVirtualDisplay && keepVirtualDisplayOnDisconnect
+            metalView.updateStreamTargetFps(targetFps)
             core.updateConfig(buildConfigC())
         }
     }
@@ -1513,6 +1521,7 @@ final class StreamSession: ObservableObject {
 
         statsTimer?.invalidate()
         statsTimer = nil
+        metalView.stopStreaming()
         metalView.releaseAllPressedKeys()
         metalView.resetCursorState()
         if tearDownMediaSynchronously {

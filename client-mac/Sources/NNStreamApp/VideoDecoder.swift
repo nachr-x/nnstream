@@ -5,7 +5,7 @@ import VideoToolbox
 
 /// Low-latency hardware HEVC (8-bit NV12 & 10-bit P010 HDR) decoder backed by Apple VideoToolbox.
 final class VideoDecoder {
-    typealias DecodedFrameCallback = (CVPixelBuffer, Bool, Double, Int, Double) -> Void
+    typealias DecodedFrameCallback = (CVPixelBuffer, Bool, Double, Int, Double, UInt64) -> Void
     typealias RequestIdrCallback = () -> Void
 
     private let decodeQueue = DispatchQueue(label: "nn.stream.videotoolbox", qos: .userInteractive)
@@ -48,13 +48,13 @@ final class VideoDecoder {
         }
     }
 
-    func decodeAnnexB(_ annexB: Data, isIdr: Bool, isHdr10: Bool, hostEncodeMs: Double) {
+    func decodeAnnexB(_ annexB: Data, isIdr: Bool, isHdr10: Bool, hostEncodeMs: Double, captureTsUs: UInt64 = 0) {
         decodeQueue.async { [weak self] in
-            self?.decodeAnnexBInternal(annexB, isIdr: isIdr, isHdr10: isHdr10, hostEncodeMs: hostEncodeMs)
+            self?.decodeAnnexBInternal(annexB, isIdr: isIdr, isHdr10: isHdr10, hostEncodeMs: hostEncodeMs, captureTsUs: captureTsUs)
         }
     }
 
-    private func decodeAnnexBInternal(_ annexB: Data, isIdr: Bool, isHdr10: Bool, hostEncodeMs: Double) {
+    private func decodeAnnexBInternal(_ annexB: Data, isIdr: Bool, isHdr10: Bool, hostEncodeMs: Double, captureTsUs: UInt64) {
         let nalus = splitAnnexBNALUs(annexB)
         guard !nalus.isEmpty else { return }
 
@@ -175,6 +175,7 @@ final class VideoDecoder {
         let hdrFlag = isHdr10
         let frameByteCount = annexB.count
         let encodeMs = hostEncodeMs
+        let frameCaptureTsUs = captureTsUs
         let cb = onFrame
         VTDecompressionSessionDecodeFrame(
             session,
@@ -207,7 +208,7 @@ final class VideoDecoder {
                 return
             }
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - submitStart) * 1000.0
-            cb(pixelBuffer, hdrFlag, elapsedMs, frameByteCount, encodeMs)
+            cb(pixelBuffer, hdrFlag, elapsedMs, frameByteCount, encodeMs, frameCaptureTsUs)
         }
     }
 
